@@ -4115,6 +4115,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -4144,6 +4145,7 @@ dependencies = [
  "vera2-core",
  "vera2-mcp",
  "vera2-serve",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4157,6 +4159,7 @@ dependencies = [
  "flate2",
  "futures",
  "ignore",
+ "libc",
  "memmap2",
  "model2vec-rs",
  "ndarray 0.17.2",

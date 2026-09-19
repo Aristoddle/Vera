@@ -120,6 +120,7 @@ pub fn chunks_from_symbols(
                     language,
                     symbol_type: Some(SymbolType::Block),
                     symbol_name: None,
+                    part_index: None,
                 });
                 chunk_index += 1;
             }
@@ -148,6 +149,7 @@ pub fn chunks_from_symbols(
                 language,
                 symbol_type: Some(symbol.symbol_type),
                 symbol_name: symbol.name.clone(),
+                part_index: None,
             });
             chunk_index += 1;
         }
@@ -173,6 +175,7 @@ pub fn chunks_from_symbols(
                 language,
                 symbol_type: Some(SymbolType::Block),
                 symbol_name: None,
+                part_index: None,
             });
         }
     }
@@ -198,6 +201,7 @@ pub fn whole_file_chunk(source: &str, file_path: &str, language: Language) -> Ve
         language,
         symbol_type: Some(SymbolType::Block),
         symbol_name: Some(file_name(file_path).to_string()),
+        part_index: None,
     }]
 }
 
@@ -229,8 +233,6 @@ fn split_large_symbol(
             find_split_boundary(lines, current, ideal_end, max_lines)
         };
         let content = join_lines(lines, current, chunk_end);
-        let sub_name = symbol.name.as_ref().map(|n| format!("{n} (part {part})"));
-
         chunks.push(Chunk {
             id: format!("{file_path}:{}", *chunk_index),
             file_path: file_path.to_string(),
@@ -239,7 +241,8 @@ fn split_large_symbol(
             content,
             language,
             symbol_type: Some(symbol.symbol_type),
-            symbol_name: sub_name,
+            symbol_name: symbol.name.clone(),
+            part_index: Some(part),
         });
 
         *chunk_index += 1;
@@ -376,6 +379,7 @@ pub fn markdown_section_chunks(source: &str, file_path: &str) -> Vec<Chunk> {
                         language: Language::Markdown,
                         symbol_type: Some(SymbolType::Block),
                         symbol_name: Some(name),
+                        part_index: None,
                     });
                     chunk_index += 1;
                 }
@@ -399,6 +403,7 @@ pub fn markdown_section_chunks(source: &str, file_path: &str) -> Vec<Chunk> {
             language: Language::Markdown,
             symbol_type: Some(SymbolType::Block),
             symbol_name: Some(name),
+            part_index: None,
         });
     }
 
@@ -462,6 +467,7 @@ pub fn rst_section_chunks(source: &str, file_path: &str, headings: &[(u32, Strin
                 language: Language::Rst,
                 symbol_type: Some(SymbolType::Block),
                 symbol_name: Some(file_name(file_path).to_string()),
+                part_index: None,
             });
             chunk_index += 1;
         }
@@ -492,6 +498,7 @@ pub fn rst_section_chunks(source: &str, file_path: &str, headings: &[(u32, Strin
             language: Language::Rst,
             symbol_type: Some(SymbolType::Block),
             symbol_name: Some(title.clone()),
+            part_index: None,
         });
         chunk_index += 1;
     }
@@ -534,6 +541,7 @@ pub fn tier0_line_chunks(source: &str, file_path: &str, language: Language) -> V
                 language,
                 symbol_type: Some(SymbolType::Block),
                 symbol_name: None,
+                part_index: None,
             });
             chunk_index += 1;
         }
@@ -590,24 +598,105 @@ pub fn split_oversized_chunks(chunks: Vec<Chunk>, max_bytes: usize) -> Vec<Chunk
             // Ensure at least one line per sub-chunk.
             let end = lo.max(current);
             let sub_content = lines[current as usize..=end as usize].join("\n");
-            let sub_name = chunk
-                .symbol_name
-                .as_ref()
-                .map(|n| format!("{n} (part {part})"));
+            let bare_name = chunk.symbol_name.clone();
+            let is_single = part == 1 && end + 1 >= total;
+            let part_index = if bare_name.is_none() || is_single {
+                None
+            } else {
+                Some(part)
+            };
+            let id = if is_single {
+                chunk.id.clone()
+            } else {
+                format!("{}:{part}", chunk.id)
+            };
 
             result.push(Chunk {
-                id: format!("{}:{part}", chunk.id),
+                id,
                 file_path: chunk.file_path.clone(),
                 line_start: chunk.line_start + current,
                 line_end: chunk.line_start + end,
                 content: sub_content,
                 language: chunk.language,
                 symbol_type: chunk.symbol_type,
-                symbol_name: if part == 1 && end + 1 >= total {
-                    chunk.symbol_name.clone()
+                symbol_name: bare_name,
+                part_index,
+            });
+
+            part += 1;
+            current = end + 1;
+        }
+    }
+    result
+}
+
+/// Split chunks that exceed `max_chars` (character count) into smaller sub-chunks.
+///
+/// 0 disables char-based splitting (DEFAULT OFF). When enabled (~750), each
+/// oversized chunk is split at line boundaries so no sub-chunk exceeds
+/// `max_chars` characters. Mirrors `split_oversized_chunks` but uses
+/// character counts rather than byte counts, giving finer embedding locality
+/// for long chunks while preserving line boundaries.
+///
+pub fn split_oversized_chunks_by_chars(chunks: Vec<Chunk>, max_chars: usize) -> Vec<Chunk> {
+    if max_chars == 0 {
+        return chunks;
+    }
+
+    let mut result = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let char_count = chunk.content.chars().count();
+        if char_count <= max_chars {
+            result.push(chunk);
+            continue;
+        }
+
+        let lines: Vec<&str> = chunk.content.lines().collect();
+        let total = lines.len() as u32;
+        let mut current: u32 = 0;
+        let mut part = 1u32;
+
+        while current < total {
+            let mut lo = current;
+            let mut hi = (total - 1).min(current + 500);
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                let candidate: usize = lines[current as usize..=mid as usize]
+                    .iter()
+                    .map(|l| l.chars().count() + 1)
+                    .sum();
+                if candidate <= max_chars {
+                    lo = mid;
                 } else {
-                    sub_name
-                },
+                    hi = mid - 1;
+                }
+            }
+
+            let end = lo.max(current);
+            let sub_content = lines[current as usize..=end as usize].join("\n");
+            let bare_name = chunk.symbol_name.clone();
+            let is_single = part == 1 && end + 1 >= total;
+            let part_index = if bare_name.is_none() || is_single {
+                None
+            } else {
+                Some(part)
+            };
+            let id = if is_single {
+                chunk.id.clone()
+            } else {
+                format!("{}:{part}", chunk.id)
+            };
+
+            result.push(Chunk {
+                id,
+                file_path: chunk.file_path.clone(),
+                line_start: chunk.line_start + current,
+                line_end: chunk.line_start + end,
+                content: sub_content,
+                language: chunk.language,
+                symbol_type: chunk.symbol_type,
+                symbol_name: bare_name,
+                part_index,
             });
 
             part += 1;
@@ -907,10 +996,21 @@ mod tests {
                 all_content.push('\n');
             }
             all_content.push_str(&chunk.content);
-            // Sub-chunks should have part numbers in name
-            assert!(
-                chunk.symbol_name.as_ref().unwrap().contains("part"),
-                "sub-chunk should have part number"
+            // Sub-chunks store bare name plus part_index
+            assert_eq!(
+                chunk.symbol_name.as_deref(),
+                Some("big"),
+                "sub-chunk should store bare name"
+            );
+            assert_eq!(
+                chunk.part_index,
+                Some((i as u32) + 1),
+                "sub-chunk part_index should be 1-based"
+            );
+            assert_eq!(
+                chunk.display_name(),
+                Some(format!("big (part {})", i + 1)),
+                "display name should compose suffix"
             );
         }
         assert_eq!(all_content, source);
@@ -1067,5 +1167,376 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].symbol_name.as_deref(), Some("Title"));
         assert!(chunks[0].content.contains("## not a heading"));
+    }
+
+    #[test]
+    fn line_count_split_stores_bare_name_and_part_index() {
+        let mut lines = vec!["fn big() {".to_string()];
+        for i in 0..8 {
+            lines.push(format!("    let x{i} = {i};"));
+        }
+        lines.push("}".to_string());
+        let source = lines.join("\n");
+        let symbols = vec![RawSymbol {
+            name: Some("big".to_string()),
+            symbol_type: SymbolType::Function,
+            start_byte: 0,
+            end_byte: source.len(),
+            start_row: 0,
+            end_row: 9,
+        }];
+        let config = IndexingConfig {
+            max_chunk_lines: 3,
+            ..Default::default()
+        };
+        let chunks = chunks_from_symbols(&symbols, &source, "test.rs", Language::Rust, &config);
+        assert!(chunks.len() > 1);
+        for (idx, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.symbol_name.as_deref(), Some("big"));
+            assert_eq!(chunk.part_index, Some((idx as u32) + 1));
+            assert_eq!(
+                chunk.display_name(),
+                Some(format!("big (part {})", idx + 1))
+            );
+        }
+    }
+
+    #[test]
+    fn byte_budget_single_part_stays_bare() {
+        let content = "fn tiny() { let x = 1; }".to_string();
+        let chunk = Chunk {
+            id: "src/lib.rs:0".to_string(),
+            file_path: "src/lib.rs".to_string(),
+            line_start: 1,
+            line_end: 1,
+            content: content.clone(),
+            language: Language::Rust,
+            symbol_type: Some(SymbolType::Function),
+            symbol_name: Some("tiny".to_string()),
+            part_index: None,
+        };
+        let result = split_oversized_chunks(vec![chunk.clone()], 10_000);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].id, chunk.id);
+        assert_eq!(result[0].symbol_name.as_deref(), Some("tiny"));
+        assert_eq!(result[0].part_index, None);
+        assert_eq!(result[0].display_name().as_deref(), Some("tiny"));
+    }
+
+    #[test]
+    fn byte_budget_split_stores_bare_and_part_index() {
+        let lines: Vec<String> = (0..30).map(|i| format!("line {i} content")).collect();
+        let content = lines.join("\n");
+        let chunk = Chunk {
+            id: "src/large.rs:0".to_string(),
+            file_path: "src/large.rs".to_string(),
+            line_start: 1,
+            line_end: 30,
+            content,
+            language: Language::Rust,
+            symbol_type: Some(SymbolType::Function),
+            symbol_name: Some("LargeFn".to_string()),
+            part_index: None,
+        };
+        // Force split with tiny max_bytes
+        let result = split_oversized_chunks(vec![chunk], 50);
+        assert!(result.len() > 1);
+        for (idx, c) in result.iter().enumerate() {
+            assert_eq!(c.symbol_name.as_deref(), Some("LargeFn"));
+            assert_eq!(c.part_index, Some((idx as u32) + 1));
+            assert_eq!(
+                c.display_name(),
+                Some(format!("LargeFn (part {})", idx + 1))
+            );
+            assert_eq!(c.id, format!("src/large.rs:0:{}", idx + 1));
+        }
+    }
+
+    #[test]
+    fn literal_part_suffix_is_verbatim() {
+        // Symbol legitimately named "foo (part 2)" should not be decomposed
+        let source = "fn foo() {}\n";
+        let symbols = vec![RawSymbol {
+            name: Some("foo (part 2)".to_string()),
+            symbol_type: SymbolType::Function,
+            start_byte: 0,
+            end_byte: source.len(),
+            start_row: 0,
+            end_row: 0,
+        }];
+        let chunks = chunks_from_symbols(
+            &symbols,
+            source,
+            "test.rs",
+            Language::Rust,
+            &default_config(),
+        );
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].symbol_name.as_deref(), Some("foo (part 2)"));
+        assert_eq!(chunks[0].part_index, None);
+        assert_eq!(chunks[0].display_name().as_deref(), Some("foo (part 2)"));
+    }
+
+    #[test]
+    fn display_helper_is_single_source() {
+        // Compose is the single source; decompose never used for identity
+        assert_eq!(
+            crate::types::display_symbol_name("myfn", Some(2)),
+            "myfn (part 2)"
+        );
+        assert_eq!(crate::types::display_symbol_name("myfn", None), "myfn");
+        assert_eq!(
+            crate::types::display_symbol_name("foo (part 2)", None),
+            "foo (part 2)"
+        );
+        assert_eq!(
+            crate::types::display_symbol_name("foo (part 2)", Some(1)),
+            "foo (part 2) (part 1)"
+        );
+    }
+
+    #[test]
+    fn split_threshold_probes_are_uniform_across_sites() {
+        // SizeProbe190 (≈198 lines, below threshold) must remain single-part
+        // and SizeProbe195/200 (>200 lines) must split, all storing bare names.
+        // This exercises the line-count split site uniformly.
+        for (probe, expected_parts) in [
+            ("SizeProbe190", 1),
+            ("SizeProbe195", 2),
+            ("SizeProbe200", 2),
+        ] {
+            let line_count = match probe {
+                "SizeProbe190" => 198,
+                "SizeProbe195" => 203,
+                _ => 208,
+            };
+            let mut lines = vec![format!("export function {probe}() {{")];
+            for i in 0..(line_count - 2) {
+                lines.push(format!("  const line{i} = {i};"));
+            }
+            lines.push("}".to_string());
+            let source = lines.join("\n");
+            let symbols = vec![RawSymbol {
+                name: Some(probe.to_string()),
+                symbol_type: SymbolType::Function,
+                start_byte: 0,
+                end_byte: source.len(),
+                start_row: 0,
+                end_row: line_count - 1,
+            }];
+            let chunks = chunks_from_symbols(
+                &symbols,
+                &source,
+                &format!("src/sizes/{probe}.tsx"),
+                Language::TypeScript,
+                &default_config(),
+            );
+            let probe_chunks: Vec<_> = chunks
+                .iter()
+                .filter(|c| c.symbol_name.as_deref() == Some(probe))
+                .collect();
+            if expected_parts == 1 {
+                assert_eq!(
+                    probe_chunks.len(),
+                    1,
+                    "{probe} should not split: got {} chunks",
+                    probe_chunks.len()
+                );
+                assert_eq!(probe_chunks[0].part_index, None);
+            } else {
+                assert!(
+                    probe_chunks.len() >= 2,
+                    "{probe} should split: got {} chunks",
+                    probe_chunks.len()
+                );
+                for (idx, chunk) in probe_chunks.iter().enumerate() {
+                    assert_eq!(
+                        chunk.symbol_name.as_deref(),
+                        Some(probe),
+                        "split parts must keep bare name"
+                    );
+                    assert_eq!(chunk.part_index, Some((idx as u32) + 1));
+                }
+            }
+        }
+
+        // Byte-budget site must produce the same bare + part_index shape.
+        let content = "line content\n".repeat(50);
+        let chunk = Chunk {
+            id: "src/large.rs:0".to_string(),
+            file_path: "src/large.rs".to_string(),
+            line_start: 1,
+            line_end: 50,
+            content: content.clone(),
+            language: Language::Rust,
+            symbol_type: Some(SymbolType::Function),
+            symbol_name: Some("ByteProbe".to_string()),
+            part_index: None,
+        };
+        let unsplit = split_oversized_chunks(vec![chunk.clone()], 10_000);
+        assert_eq!(unsplit.len(), 1);
+        assert_eq!(unsplit[0].symbol_name.as_deref(), Some("ByteProbe"));
+        assert_eq!(unsplit[0].part_index, None);
+
+        let split = split_oversized_chunks(vec![chunk], 200);
+        assert!(split.len() >= 2);
+        for (idx, c) in split.iter().enumerate() {
+            assert_eq!(c.symbol_name.as_deref(), Some("ByteProbe"));
+            assert_eq!(c.part_index, Some((idx as u32) + 1));
+        }
+    }
+
+    // ── Issue #196 hypothesis: ~750-char chunks (DEFAULT OFF, byte-identical when off) ──
+
+    #[test]
+    fn chunk_max_chars_off_is_byte_identical() {
+        // Gating: when chunk_max_chars is 0 (DEFAULT OFF), char splitting must be
+        // a no-op and produce byte-identical output vs master (no extra splits).
+        let content = "a".repeat(2000);
+        let chunk = Chunk {
+            id: "src/large.rs:0".to_string(),
+            file_path: "src/large.rs".to_string(),
+            line_start: 1,
+            line_end: 1,
+            content: content.clone(),
+            language: Language::Rust,
+            symbol_type: Some(SymbolType::Function),
+            symbol_name: Some("Large".to_string()),
+            part_index: None,
+        };
+        let unsplit = split_oversized_chunks_by_chars(vec![chunk.clone()], 0);
+        assert_eq!(
+            unsplit.len(),
+            1,
+            "max_chars=0 must not split (DEFAULT OFF, byte-identical)"
+        );
+        assert_eq!(unsplit[0].content, content);
+        assert_eq!(unsplit[0].id, chunk.id);
+        assert_eq!(unsplit[0].part_index, None);
+
+        // Also verify the high-level config gating: default IndexingConfig
+        // (chunk_max_chars=0) produces same chunks as master.
+        let default_cfg = IndexingConfig::default();
+        assert_eq!(default_cfg.chunk_max_chars, 0);
+        assert_eq!(default_cfg.chunk_max_chars_effective(), 0);
+        assert!(!default_cfg.chunk_max_chars_enabled());
+        // Simulate a file that would be split by the 750-char knob but not by
+        // the 24 KB byte cap. With knob off, it must stay single-part.
+        let line = "x".repeat(100);
+        let src = (0..10).map(|_| line.clone()).collect::<Vec<_>>().join("\n");
+        let chunks_byte_only = split_oversized_chunks(
+            vec![Chunk {
+                id: "src/file.rs:0".to_string(),
+                file_path: "src/file.rs".to_string(),
+                line_start: 1,
+                line_end: 10,
+                content: src.clone(),
+                language: Language::Rust,
+                symbol_type: Some(SymbolType::Function),
+                symbol_name: Some("Func".to_string()),
+                part_index: None,
+            }],
+            24_576,
+        );
+        assert_eq!(
+            chunks_byte_only.len(),
+            1,
+            "24 KB cap should not split 1 KB file"
+        );
+        let chunks_gated = split_oversized_chunks_by_chars(
+            chunks_byte_only.clone(),
+            default_cfg.chunk_max_chars_effective(),
+        );
+        assert_eq!(
+            chunks_gated.len(),
+            chunks_byte_only.len(),
+            "char knob OFF must be byte-identical (no extra splits)"
+        );
+        assert_eq!(chunks_gated[0].content, chunks_byte_only[0].content);
+    }
+
+    #[test]
+    fn chunk_max_chars_on_splits_finer_than_byte_cap() {
+        // When enabled at ~750 chars, a long chunk should be split into
+        // finer pieces than the 24 KB byte cap would.
+        let content = "line content with some text\n".repeat(50); // ~1400 chars
+        let chunk = Chunk {
+            id: "src/large.rs:0".to_string(),
+            file_path: "src/large.rs".to_string(),
+            line_start: 1,
+            line_end: 50,
+            content: content.clone(),
+            language: Language::Rust,
+            symbol_type: Some(SymbolType::Function),
+            symbol_name: Some("Large".to_string()),
+            part_index: None,
+        };
+        let unsplit_bytes = split_oversized_chunks(vec![chunk.clone()], 24_576);
+        assert_eq!(
+            unsplit_bytes.len(),
+            1,
+            "24 KB byte cap should not split this"
+        );
+        let split_chars = split_oversized_chunks_by_chars(vec![chunk], 750);
+        assert!(
+            split_chars.len() >= 2,
+            "750-char budget should split into ≥2 parts, got {}",
+            split_chars.len()
+        );
+        for c in &split_chars {
+            assert!(
+                c.content.chars().count() <= 750,
+                "sub-chunk exceeds 750 chars: {} chars",
+                c.content.chars().count()
+            );
+            assert_eq!(c.symbol_name.as_deref(), Some("Large"));
+        }
+        // part_index and bare-name shape mirrors byte path
+        for (idx, c) in split_chars.iter().enumerate() {
+            assert_eq!(c.part_index, Some((idx as u32) + 1));
+            assert_eq!(c.id, format!("src/large.rs:0:{}", idx + 1));
+        }
+        // Single-part unsplit case must keep bare name and no part_index
+        let small = Chunk {
+            id: "src/small.rs:0".to_string(),
+            file_path: "src/small.rs".to_string(),
+            line_start: 1,
+            line_end: 1,
+            content: "small".to_string(),
+            language: Language::Rust,
+            symbol_type: Some(SymbolType::Function),
+            symbol_name: Some("Small".to_string()),
+            part_index: None,
+        };
+        let unsplit_small = split_oversized_chunks_by_chars(vec![small.clone()], 750);
+        assert_eq!(unsplit_small.len(), 1);
+        assert_eq!(unsplit_small[0].part_index, None);
+        assert_eq!(unsplit_small[0].id, small.id);
+    }
+
+    #[test]
+    fn chunk_max_chars_split_preserves_no_gaps() {
+        // No content gaps when splitting by chars (same guarantee as bytes).
+        let lines: Vec<String> = (0..20).map(|i| format!("line {i} content")).collect();
+        let content = lines.join("\n");
+        let chunk = Chunk {
+            id: "src/file.rs:0".to_string(),
+            file_path: "src/file.rs".to_string(),
+            line_start: 1,
+            line_end: 20,
+            content: content.clone(),
+            language: Language::Rust,
+            symbol_type: Some(SymbolType::Function),
+            symbol_name: Some("Func".to_string()),
+            part_index: None,
+        };
+        let split = split_oversized_chunks_by_chars(vec![chunk], 50);
+        assert!(split.len() > 1);
+        let reconstructed = split
+            .iter()
+            .map(|c| c.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(reconstructed, content);
     }
 }

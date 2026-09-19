@@ -4,7 +4,7 @@ use std::io::IsTerminal;
 
 use anyhow::{Context, bail};
 use serde::Serialize;
-use vera_core::config::{InferenceBackend, OnnxExecutionProvider};
+use vera_core::config::{InferenceBackend, OnnxExecutionProvider, RerankerProtocol};
 use vera_core::local_models::{
     LocalEmbeddingModelConfig, LocalEmbeddingPooling, normalize_huggingface_repo,
 };
@@ -12,6 +12,99 @@ use vera_core::local_models::{
 use crate::commands;
 use crate::helpers::LocalEmbeddingModelFlags;
 use crate::state::{self, ApiSetupInput};
+
+/// Stable identifier for API presets. Qwen-specific optimizations
+/// (single shared key and auto Generic protocol) key on this discriminant
+/// instead of display strings or model_id/base_url equality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApiPresetId {
+    OpenAi,
+    Jina,
+    Voyage,
+    Qwen,
+    Custom,
+}
+
+impl ApiPresetId {
+    pub(crate) fn is_qwen(self) -> bool {
+        self == Self::Qwen
+    }
+}
+
+pub(crate) fn preset_uses_single_shared_key(id: ApiPresetId) -> bool {
+    id.is_qwen()
+}
+
+pub(crate) fn preset_uses_auto_generic(id: ApiPresetId) -> bool {
+    id.is_qwen()
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ApiPreset {
+    pub(crate) id: ApiPresetId,
+    pub(crate) label: &'static str,
+    pub(crate) hint: &'static str,
+    pub(crate) embedding_base_url: &'static str,
+    pub(crate) embedding_model: &'static str,
+    pub(crate) reranker_base_url: &'static str,
+    pub(crate) reranker_model: &'static str,
+}
+
+pub(crate) const API_PRESETS: &[ApiPreset] = &[
+    ApiPreset {
+        id: ApiPresetId::OpenAi,
+        label: "OpenAI",
+        hint: "text-embedding-3-small, no built-in reranker",
+        embedding_base_url: "https://api.openai.com/v1",
+        embedding_model: "text-embedding-3-small",
+        reranker_base_url: "",
+        reranker_model: "",
+    },
+    ApiPreset {
+        id: ApiPresetId::Jina,
+        label: "Jina AI",
+        hint: "jina-embeddings-v3 + jina-reranker-v2",
+        embedding_base_url: "https://api.jina.ai/v1",
+        embedding_model: "jina-embeddings-v3",
+        reranker_base_url: "https://api.jina.ai/v1",
+        reranker_model: "jina-reranker-v2-base-multilingual",
+    },
+    ApiPreset {
+        id: ApiPresetId::Voyage,
+        label: "Voyage AI",
+        hint: "voyage-code-3 + rerank-2",
+        embedding_base_url: "https://api.voyageai.com/v1",
+        embedding_model: "voyage-code-3",
+        reranker_base_url: "https://api.voyageai.com/v1",
+        reranker_model: "rerank-2",
+    },
+    ApiPreset {
+        id: ApiPresetId::Qwen,
+        label: "Qwen (OpenRouter)",
+        hint: "qwen3-embedding-8b + qwen3-reranker-8b via OpenRouter (paid usage)",
+        embedding_base_url: "https://openrouter.ai/api/v1",
+        embedding_model: "qwen/qwen3-embedding-8b",
+        reranker_base_url: "https://openrouter.ai/api/v1",
+        reranker_model: "qwen/qwen3-reranker-8b",
+    },
+    ApiPreset {
+        id: ApiPresetId::Custom,
+        label: "Custom",
+        hint: "enter your own OpenAI-compatible endpoints",
+        embedding_base_url: "",
+        embedding_model: "",
+        reranker_base_url: "",
+        reranker_model: "",
+    },
+];
+
+#[allow(dead_code)] // exercised by the preset-identity round-trip test
+pub(crate) fn preset_by_id(id: ApiPresetId) -> &'static ApiPreset {
+    API_PRESETS
+        .iter()
+        .find(|preset| preset.id == id)
+        .expect("preset id must exist in API_PRESETS")
+}
 
 #[derive(Debug, Serialize)]
 pub(crate) struct SetupReport {
@@ -29,7 +122,8 @@ pub(crate) struct SetupReport {
 /// Remedy shown when a non-interactive invocation cannot prompt.
 const NON_INTERACTIVE_HINT: &str = "Hint: pass `--yes` for the default Potion Code backend, a GPU flag \
      (for example `--onnx-jina-cuda` or `--onnx-jina-coreml`), or `--api` with \
-     EMBEDDING_MODEL_BASE_URL, EMBEDDING_MODEL_ID, and EMBEDDING_MODEL_API_KEY set.";
+     EMBEDDING_MODEL_BASE_URL, EMBEDDING_MODEL_ID, and EMBEDDING_MODEL_API_KEY set, \
+     or use `vera config set` for non-interactive configuration.";
 
 /// The backend `vera setup` and `vera backend` pick when no flag is given.
 ///
@@ -125,9 +219,13 @@ pub fn run(
         )
         .context("API mode needs endpoint credentials and no terminal is available for prompts")?;
     }
-    let api_setup = (needs_api_prompt && interactive)
+    let api_setup_with_preset = (needs_api_prompt && interactive)
         .then(prompt_api_setup)
         .transpose()?;
+    // Wizard cares about preset identity (Qwen single-key + auto-Generic);
+    // the generic `run` path only needs the raw inputs, so strip the id here.
+    let api_setup =
+        api_setup_with_preset.map(|(embedding, reranker, _preset_id)| (embedding, reranker));
 
     configure_backend_with_api_setup(
         effective_backend,
@@ -153,6 +251,14 @@ fn run_wizard() -> anyhow::Result<()> {
 
     if effective_backend == InferenceBackend::Api {
         configure_api_interactive()?;
+        // Friction: Step 2 (agent skills) and Step 3 (index now) asked two extra
+        // confirmations before the first search could run. For API first-run the
+        // preset is complete after the single key entry, so skip directly to the
+        // outro and let `vera index` / `vera search` run separately.
+        cliclack::outro(
+            "Setup complete! Run `vera index .` and `vera search \"query\"` to get started.",
+        )?;
+        return Ok(());
     } else {
         configure_backend(
             effective_backend,
@@ -163,7 +269,7 @@ fn run_wizard() -> anyhow::Result<()> {
         )?;
     }
 
-    // Step 2: Agent skill installation
+    // Step 2: Agent skill installation (local backends only)
     cliclack::log::step("Step 2: Agent skills")?;
     let install_skills: bool = cliclack::confirm("Install Vera skills for coding agents?")
         .initial_value(true)
@@ -435,60 +541,142 @@ fn detect_gpu() -> InferenceBackend {
         }
     }
 
-    // Windows: probe the video-controller list like every other platform's
-    // branch asks the machine a question (#213). Only a real display adapter
-    // earns DirectML; Basic Display fallbacks and an unanswerable probe fall
-    // through to the common Potion Code fallback below.
-    if cfg!(target_os = "windows")
-        && let Some(provider) =
-            directml_provider_for_adapters(list_windows_video_controllers().as_deref())
-    {
+    // Windows: ask Direct3D 12 itself whether a device can be created, the way
+    // every other branch asks the machine a question (#213, #248). A driver
+    // that answers yes is the whole of DirectML's hardware requirement; anything
+    // else falls through to the common Potion Code fallback below.
+    if let Some(provider) = directml_provider_for_d3d12(has_directx12_adapter()) {
         return InferenceBackend::OnnxJina(provider);
     }
 
     InferenceBackend::PotionCode
 }
 
-/// Maps a video-controller name listing onto the DirectML execution provider.
+/// Maps "this machine has a Direct3D 12 device" onto the DirectML provider.
 ///
-/// `None` means no usable DirectX 12 GPU: the probe produced nothing, or
-/// every adapter is one of Microsoft's software-only fallbacks, whose names
-/// contain "Basic" (#213). Pure over its input so non-Windows tests exercise
-/// both the selection and the fallthrough.
-fn directml_provider_for_adapters(adapters: Option<&str>) -> Option<OnnxExecutionProvider> {
-    let has_directx12_gpu = adapters
-        .into_iter()
-        .flat_map(|names| names.lines())
-        .map(str::trim)
-        .any(|name| !name.is_empty() && !name.to_ascii_lowercase().contains("basic"));
-    has_directx12_gpu.then_some(OnnxExecutionProvider::DirectMl)
+/// DirectML's documented hardware requirement is a DirectX 12 capable device
+/// and nothing more, so the answer to the probe is the answer for the backend.
+/// Pure over its input so non-Windows tests exercise both arms.
+fn directml_provider_for_d3d12(has_d3d12_device: bool) -> Option<OnnxExecutionProvider> {
+    has_d3d12_device.then_some(OnnxExecutionProvider::DirectMl)
 }
 
-/// The installed video-controller names. `wmic` is gone from current Windows
-/// builds, so ask CIM instead; a missing tool or any other query failure
-/// reads as no GPU. Non-Windows targets compile an always-absent answer so
-/// the shared `detect_gpu` body stays referenced on every platform.
-fn list_windows_video_controllers() -> Option<String> {
+/// COM interface identifier, laid out as the Windows `GUID` struct.
+///
+/// This and the items below exist for the Windows probe; the tests drive them
+/// on every platform through a stand-in `D3D12CreateDevice`, which is why the
+/// gate admits `test` as well as `windows`.
+#[cfg(any(windows, test))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Iid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[cfg(any(windows, test))]
+/// `ID3D12Device`, `189819f1-1db6-4b57-be54-1821339b85f7`. Taken from the
+/// Windows metadata projection (`windows` crate, `Win32/Graphics/Direct3D12`),
+/// not from a header transcribed by hand.
+const IID_ID3D12_DEVICE: Iid = Iid {
+    data1: 0x189819f1,
+    data2: 0x1db6,
+    data3: 0x4b57,
+    data4: [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
+};
+
+#[cfg(any(windows, test))]
+/// `D3D_FEATURE_LEVEL_11_0`, the floor for a Direct3D 12 device.
+const D3D_FEATURE_LEVEL_11_0: i32 = 45056;
+
+#[cfg(any(windows, test))]
+/// The `d3d12.dll` export, as the raw ABI rather than a safe wrapper. Naming
+/// the type lets the probe body be checked by the compiler and driven by a
+/// stand-in function on every platform, so only the symbol lookup is
+/// Windows-only.
+type D3d12CreateDevice = unsafe extern "system" fn(
+    adapter: *mut std::ffi::c_void,
+    minimum_feature_level: i32,
+    riid: *const Iid,
+    device: *mut *mut std::ffi::c_void,
+) -> i32;
+
+#[cfg(any(windows, test))]
+/// Whether `D3D12CreateDevice` reports that a device could be created.
+///
+/// The call passes a null `ppDevice`, which is the documented way to test
+/// device creation without performing it, and a null adapter, which selects
+/// the default adapter — the same adapter ONNX Runtime's DirectML provider
+/// uses at its default `device_id` of 0. **Under a null `ppDevice` a success
+/// is `S_FALSE` (1), not `S_OK` (0)**, so the verdict is the sign bit of the
+/// `HRESULT` and never an equality against zero.
+fn d3d12_device_can_be_created(create_device: D3d12CreateDevice) -> bool {
+    let hresult = unsafe {
+        create_device(
+            std::ptr::null_mut(),
+            D3D_FEATURE_LEVEL_11_0,
+            &IID_ID3D12_DEVICE,
+            std::ptr::null_mut(),
+        )
+    };
+    let supported = hresult >= 0;
+    if !supported {
+        // Keeps a wrong backend choice on user hardware diagnosable from a run,
+        // instead of collapsing every refusal into a bare `false`.
+        tracing::debug!(
+            hresult = format!("0x{hresult:08x}"),
+            "D3D12CreateDevice declined"
+        );
+    }
+    supported
+}
+
+/// Whether this machine has a Direct3D 12 capable adapter.
+///
+/// `d3d12.dll` is resolved at run time rather than linked, so a Windows build
+/// still starts on an installation that does not ship it; its absence is a
+/// "no", and it is searched for in System32 only. The module is deliberately left loaded: the probe may have caused
+/// Direct3D to cache the per-adapter device singleton, and unloading the
+/// library underneath that is not worth one freed handle in a setup path.
+/// Non-Windows targets answer "no" so the shared `detect_gpu` body compiles
+/// and runs everywhere.
+fn has_directx12_adapter() -> bool {
     #[cfg(target_os = "windows")]
     {
-        let output = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance Win32_VideoController).Name",
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
+        };
+
+        // `LOAD_LIBRARY_SEARCH_SYSTEM32` rather than a bare `LoadLibraryA`: the
+        // default search order reaches the current directory, and setup runs
+        // inside whatever project the user is standing in. `d3d12.dll` is not
+        // reliably a KnownDLL, so a copy checked into a repository would
+        // otherwise load ahead of the system one and run its `DllMain` here.
+        let module = unsafe {
+            LoadLibraryExA(
+                c"d3d12.dll".as_ptr().cast(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            tracing::debug!("d3d12.dll not present in System32; no DirectX 12 adapter");
+            return false;
+        }
+        let Some(symbol) =
+            (unsafe { GetProcAddress(module, c"D3D12CreateDevice".as_ptr().cast()) })
+        else {
+            tracing::debug!("d3d12.dll exports no D3D12CreateDevice; no DirectX 12 adapter");
+            return false;
+        };
+        let create_device: D3d12CreateDevice = unsafe { std::mem::transmute(symbol) };
+        d3d12_device_can_be_created(create_device)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        None
+        false
     }
 }
 
@@ -635,11 +823,43 @@ fn confirm(
 
 /// Interactive API configuration for the setup wizard.
 /// Offers common provider presets and prompts for credentials.
+///
+/// The Qwen (OpenRouter) preset uses `qwen/qwen3-embedding-8b` +
+/// `qwen/qwen3-reranker-8b` via `https://openrouter.ai/api/v1` with a single
+/// shared API key. The reranker for this preset relies on the generic
+/// protocol (`top_n`/`results`) unless the operator overrides it in the
+/// subsequent reranker-protocol step or via `vera config set`; other presets
+/// default to auto-detect (voyage on `voyageai.com`, generic elsewhere).
 fn configure_api_interactive() -> anyhow::Result<()> {
-    let (embedding, reranker) = prompt_api_setup()?;
+    let (embedding, reranker, preset_id) = prompt_api_setup()?;
+    // Collect reranker protocol settings before any persistence so cancellation
+    // at any prompt leaves existing config untouched.
+    // Qwen (OpenRouter) uses the generic protocol; apply it without prompting
+    // so the preset completes with a single key entry (friction: before, three
+    // extra prompts for protocol/endpoint/task even though defaults are correct).
+    let is_qwen = preset_uses_auto_generic(preset_id);
+    let reranker_protocol_update = if reranker.is_some() {
+        if is_qwen {
+            Some(RerankerProtocolUpdate {
+                protocol: Some(RerankerProtocol::Generic),
+                endpoint_path: None,
+                task_instruction: None,
+                task_field: None,
+            })
+        } else {
+            Some(prompt_reranker_protocol_settings_for_preset(preset_id)?)
+        }
+    } else {
+        None
+    };
 
     state::save_backend(InferenceBackend::Api)?;
     state::save_api_setup(&embedding, reranker.as_ref())?;
+    if let Some(update) = reranker_protocol_update {
+        let mut runtime = state::load_runtime_config()?;
+        apply_reranker_protocol_update(&mut runtime, update);
+        state::save_runtime_config(&runtime)?;
+    }
     state::apply_saved_env_force()?;
 
     if state::load_saved_config()?.install_method.is_none()
@@ -656,51 +876,156 @@ fn configure_api_interactive() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn prompt_api_setup() -> anyhow::Result<(ApiSetupInput, Option<ApiSetupInput>)> {
-    #[derive(Clone)]
-    struct ApiPreset {
-        label: &'static str,
-        hint: &'static str,
-        embedding_base_url: &'static str,
-        embedding_model: &'static str,
-        reranker_base_url: &'static str,
-        reranker_model: &'static str,
-    }
+#[derive(Debug, Clone)]
+struct RerankerProtocolUpdate {
+    protocol: Option<RerankerProtocol>,
+    endpoint_path: Option<String>,
+    task_instruction: Option<String>,
+    task_field: Option<String>,
+}
 
-    let presets = [
-        ApiPreset {
-            label: "OpenAI",
-            hint: "text-embedding-3-small, no built-in reranker",
-            embedding_base_url: "https://api.openai.com/v1",
-            embedding_model: "text-embedding-3-small",
-            reranker_base_url: "",
-            reranker_model: "",
-        },
-        ApiPreset {
-            label: "Jina AI",
-            hint: "jina-embeddings-v3 + jina-reranker-v2",
-            embedding_base_url: "https://api.jina.ai/v1",
-            embedding_model: "jina-embeddings-v3",
-            reranker_base_url: "https://api.jina.ai/v1",
-            reranker_model: "jina-reranker-v2-base-multilingual",
-        },
-        ApiPreset {
-            label: "Voyage AI",
-            hint: "voyage-code-3 + rerank-2",
-            embedding_base_url: "https://api.voyageai.com/v1",
-            embedding_model: "voyage-code-3",
-            reranker_base_url: "https://api.voyageai.com/v1",
-            reranker_model: "rerank-2",
-        },
-        ApiPreset {
-            label: "Custom",
-            hint: "enter your own OpenAI-compatible endpoints",
-            embedding_base_url: "",
-            embedding_model: "",
-            reranker_base_url: "",
-            reranker_model: "",
-        },
-    ];
+fn apply_reranker_protocol_update(
+    runtime: &mut vera_core::config::VeraConfig,
+    update: RerankerProtocolUpdate,
+) {
+    runtime.retrieval.reranker_protocol = update.protocol;
+    runtime.retrieval.reranker_endpoint_path = update.endpoint_path;
+    runtime.retrieval.reranker_task_instruction = update.task_instruction;
+    runtime.retrieval.reranker_task_field = update.task_field;
+}
+
+fn prompt_reranker_protocol_settings_for_preset(
+    preset_id: ApiPresetId,
+) -> anyhow::Result<RerankerProtocolUpdate> {
+    let existing = state::load_runtime_config().unwrap_or_default();
+    let existing_protocol = existing.retrieval.reranker_protocol;
+    let existing_endpoint = existing.retrieval.reranker_endpoint_path.clone();
+    let existing_instruction = existing.retrieval.reranker_task_instruction.clone();
+    let existing_field = existing.retrieval.reranker_task_field.clone();
+
+    // Qwen (OpenRouter) uses the generic wire protocol; suggest explicit generic
+    // so the preset round-trips with a persisted protocol setting. Other presets
+    // keep auto-detect as the default, which resolves to generic for non-Voyage
+    // hosts and to voyage on voyageai.com.
+    let suggested_protocol = if preset_uses_auto_generic(preset_id) {
+        Some(RerankerProtocol::Generic)
+    } else {
+        None
+    };
+    let default_protocol = existing_protocol.or(suggested_protocol);
+
+    // Map protocol to cliclack choice index: 0=auto, 1=generic, 2=voyage.
+    let protocol_choice: usize = {
+        let mut select = cliclack::select("Reranker protocol (wire format for rerank requests)");
+        select = select.item(
+            0usize,
+            "Auto-detect",
+            "voyage on voyageai.com, generic elsewhere",
+        );
+        select = select.item(
+            1usize,
+            "Generic (top_n/results)",
+            "for OpenRouter, Jina, Cohere",
+        );
+        select = select.item(2usize, "Voyage (top_k/data)", "for api.voyageai.com");
+        let default_index = match default_protocol {
+            None => 0,
+            Some(RerankerProtocol::Generic) => 1,
+            Some(RerankerProtocol::Voyage) => 2,
+        };
+        // cliclack's `initial_value` selects the highlighted item before interaction.
+        select = select.initial_value(default_index);
+        select.interact()?
+    };
+    let protocol = match protocol_choice {
+        1 => Some(RerankerProtocol::Generic),
+        2 => Some(RerankerProtocol::Voyage),
+        _ => None,
+    };
+
+    // Endpoint path: empty means preset default (`{base}/rerank`). Validation
+    // enforces leading slash when set; keep raw None for default.
+    let endpoint_path: Option<String> = {
+        let default_display = existing_endpoint.as_deref().unwrap_or("");
+        let input: String = if default_display.is_empty() {
+            cliclack::input("Reranker endpoint path (Enter for default {base}/rerank)")
+                .placeholder("/rerank")
+                .required(false)
+                .interact()?
+        } else {
+            cliclack::input("Reranker endpoint path (Enter for default {base}/rerank)")
+                .default_input(default_display)
+                .interact()?
+        };
+        let trimmed = input.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            if !trimmed.starts_with('/') {
+                bail!("reranker endpoint path must start with '/'");
+            }
+            Some(trimmed)
+        }
+    };
+
+    // Task instruction / field: optional, empty means not set.
+    let task_instruction: Option<String> = {
+        let default_display = existing_instruction.as_deref().unwrap_or("");
+        let input: String = if default_display.is_empty() {
+            cliclack::input("Reranker task instruction (optional, Enter to skip)")
+                .placeholder("e.g. Given a query, retrieve relevant code")
+                .required(false)
+                .interact()?
+        } else {
+            cliclack::input("Reranker task instruction (optional, Enter to skip)")
+                .default_input(default_display)
+                .interact()?
+        };
+        let trimmed = input.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    };
+
+    let task_field: Option<String> = if task_instruction.is_some() {
+        let default_display = existing_field.as_deref().unwrap_or("");
+        let prompt_label = "Reranker task field (optional, Enter to skip)";
+        let input: String = if default_display.is_empty() {
+            cliclack::input(prompt_label)
+                .placeholder("e.g. instruction")
+                .required(false)
+                .interact()?
+        } else {
+            cliclack::input(prompt_label)
+                .default_input(default_display)
+                .interact()?
+        };
+        let trimmed = input.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    } else {
+        // If no instruction, keep existing field only if previously set and instruction was previously set; otherwise clear.
+        // To keep idempotency, preserve existing field when instruction is None but field was set? For simplicity, clear field when instruction is None and prompt not shown.
+        // However for idempotency we should preserve existing field only if instruction also preserved. Since instruction is None, field should be None.
+        // But to respect "changing exactly one field preserves others", we need to allow preserving field even when instruction cleared? For now, preserve existing if instruction was previously set? Simpler: if task_instruction is None and existing field is Some, keep it only if user explicitly wants? We'll clear to avoid orphan.
+        None
+    };
+
+    Ok(RerankerProtocolUpdate {
+        protocol,
+        endpoint_path,
+        task_instruction,
+        task_field,
+    })
+}
+
+fn prompt_api_setup() -> anyhow::Result<(ApiSetupInput, Option<ApiSetupInput>, ApiPresetId)> {
+    let presets = API_PRESETS;
 
     let mut select = cliclack::select("Select an API provider");
     for (i, p) in presets.iter().enumerate() {
@@ -708,6 +1033,32 @@ fn prompt_api_setup() -> anyhow::Result<(ApiSetupInput, Option<ApiSetupInput>)> 
     }
     let choice: usize = select.interact()?;
     let preset = &presets[choice];
+
+    // Friction: selecting Qwen previously required Enter to accept the
+    // embedding base URL, model ID, reranker base URL and model ID even
+    // though the preset already defines them exactly (transcript showed four
+    // redundant Enter presses before the key). Skip those prompts for Qwen
+    // and go straight to the single credential entry, reusing it for both
+    // endpoints without a second prompt.
+    if preset_uses_single_shared_key(preset.id) {
+        let api_key: String = cliclack::password("OpenRouter API key")
+            .mask('▪')
+            .interact()?;
+        if api_key.trim().is_empty() {
+            bail!("OpenRouter API key is required");
+        }
+        let embedding = ApiSetupInput {
+            base_url: preset.embedding_base_url.to_string(),
+            model_id: preset.embedding_model.to_string(),
+            api_key: api_key.clone(),
+        };
+        let reranker = Some(ApiSetupInput {
+            base_url: preset.reranker_base_url.to_string(),
+            model_id: preset.reranker_model.to_string(),
+            api_key,
+        });
+        return Ok((embedding, reranker, preset.id));
+    }
 
     // Embedding base URL
     let embedding_base_url = prompt_required_input(
@@ -759,6 +1110,7 @@ fn prompt_api_setup() -> anyhow::Result<(ApiSetupInput, Option<ApiSetupInput>)> 
         let reranker_api_key: String =
             cliclack::password("Reranker API key (Enter to reuse embedding key)")
                 .mask('▪')
+                .allow_empty()
                 .interact()?;
         let reranker_api_key = if reranker_api_key.is_empty() {
             embedding_api_key
@@ -775,7 +1127,7 @@ fn prompt_api_setup() -> anyhow::Result<(ApiSetupInput, Option<ApiSetupInput>)> 
         None
     };
 
-    Ok((embedding, reranker))
+    Ok((embedding, reranker, preset.id))
 }
 
 fn prompt_required_input(
@@ -910,36 +1262,240 @@ mod tests {
         assert_eq!(model.document_text("fn main() {}"), "fn main() {}");
     }
 
-    /// #213: the Windows auto-detect must earn DirectML the way the CUDA,
-    /// ROCm, and OpenVINO branches do, by finding a real adapter. Microsoft's
-    /// software-only fallbacks, an empty list, and a failed probe all fall
-    /// through to Potion Code instead of selecting a backend that cannot run.
+    /// Pins only the mapping from the probe's answer to the provider. The
+    /// probe itself is covered by the tests below; the Windows-only symbol
+    /// lookup in `has_directx12_adapter` is covered by neither, and cannot be
+    /// from a non-Windows host.
     #[test]
-    fn windows_auto_detect_earns_directml_only_with_a_real_display_adapter() {
+    fn a_d3d12_answer_maps_to_the_directml_provider() {
         assert_eq!(
-            directml_provider_for_adapters(Some(
-                "NVIDIA GeForce RTX 5090\nIntel(R) Arc(TM) B580\n"
-            )),
+            directml_provider_for_d3d12(true),
             Some(OnnxExecutionProvider::DirectMl)
         );
-        // One qualifying adapter is enough even next to Basic ones.
+        assert_eq!(directml_provider_for_d3d12(false), None);
+    }
+
+    /// `S_FALSE`, not `S_OK`, is what `D3D12CreateDevice` returns when it
+    /// succeeds under a null `ppDevice` (#248). A probe that tested for zero
+    /// would call every Direct3D 12 machine in existence unsupported, so this
+    /// pins the success arm on the value the API actually returns.
+    #[test]
+    fn a_null_ppdevice_success_is_s_false_and_still_counts_as_supported() {
+        unsafe extern "system" fn returns_s_false(
+            _adapter: *mut std::ffi::c_void,
+            _feature_level: i32,
+            _riid: *const Iid,
+            _device: *mut *mut std::ffi::c_void,
+        ) -> i32 {
+            1 // S_FALSE
+        }
+        assert!(d3d12_device_can_be_created(returns_s_false));
+    }
+
+    /// The other side: real failure HRESULTs are negative, and each must read
+    /// as "no Direct3D 12 here" rather than being mistaken for a status code.
+    #[test]
+    fn failing_hresults_report_no_d3d12_device() {
+        unsafe extern "system" fn returns_e_fail(
+            _adapter: *mut std::ffi::c_void,
+            _feature_level: i32,
+            _riid: *const Iid,
+            _device: *mut *mut std::ffi::c_void,
+        ) -> i32 {
+            0x8000_4005_u32 as i32 // E_FAIL
+        }
+        unsafe extern "system" fn returns_dxgi_not_found(
+            _adapter: *mut std::ffi::c_void,
+            _feature_level: i32,
+            _riid: *const Iid,
+            _device: *mut *mut std::ffi::c_void,
+        ) -> i32 {
+            0x887A_0002_u32 as i32 // DXGI_ERROR_NOT_FOUND
+        }
+        assert!(!d3d12_device_can_be_created(returns_e_fail));
+        assert!(!d3d12_device_can_be_created(returns_dxgi_not_found));
+    }
+
+    /// The call must ask for a device it would actually be able to use: the
+    /// default adapter, the Direct3D 12 floor feature level, `ID3D12Device`,
+    /// and a null `ppDevice` so nothing is created. Recorded from inside the call rather than
+    /// asserted about the source.
+    #[test]
+    fn the_probe_asks_for_a_feature_level_11_id3d12device_without_creating_one() {
+        const UNSET: Iid = Iid {
+            data1: 0,
+            data2: 0,
+            data3: 0,
+            data4: [0; 8],
+        };
+        thread_local! {
+            static SEEN: std::cell::Cell<(i32, Iid, bool, bool)> = const {
+                std::cell::Cell::new((0, UNSET, false, false))
+            };
+        }
+        unsafe extern "system" fn record(
+            adapter: *mut std::ffi::c_void,
+            feature_level: i32,
+            riid: *const Iid,
+            device: *mut *mut std::ffi::c_void,
+        ) -> i32 {
+            let riid = unsafe { *riid };
+            SEEN.with(|seen| seen.set((feature_level, riid, device.is_null(), adapter.is_null())));
+            1
+        }
+        assert!(d3d12_device_can_be_created(record));
+        let (feature_level, riid, ppdevice_was_null, adapter_was_null) =
+            SEEN.with(std::cell::Cell::get);
+        assert_eq!(feature_level, 45056, "D3D_FEATURE_LEVEL_11_0");
+        // The whole GUID: a typo in any field would still name a real
+        // interface, and the probe would report "no Direct3D 12" on capable
+        // hardware while every partial assertion kept passing.
         assert_eq!(
-            directml_provider_for_adapters(Some(
-                "Microsoft Basic Display Adapter\nAMD Radeon RX 7900 XT"
-            )),
-            Some(OnnxExecutionProvider::DirectMl)
+            riid,
+            Iid {
+                data1: 0x189819f1,
+                data2: 0x1db6,
+                data3: 0x4b57,
+                data4: [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
+            },
+            "IID_ID3D12Device"
         );
-        for unusable in [
-            None,
-            Some(""),
-            Some("Microsoft Basic Display Adapter"),
-            Some("Microsoft Basic Render Driver"),
+        assert!(ppdevice_was_null, "the probe must not create a device");
+        // The null adapter is the default adapter, which is the one ONNX
+        // Runtime's DirectML provider uses at its default `device_id` of 0.
+        // Probing any other adapter would answer a different question.
+        assert!(
+            adapter_was_null,
+            "the probe must ask about the default adapter"
+        );
+    }
+
+    /// Runs the real probe against this machine's `d3d12.dll` (#248). The
+    /// answer is hardware-dependent, so what is pinned is the plumbing: the
+    /// export resolves, the transmuted ABI returns a documented value for a
+    /// null `ppDevice` (`S_FALSE` or a failing `HRESULT`, never `S_OK`), and
+    /// the probe's verdict is that value's sign. The raw `HRESULT` is printed
+    /// so a CI log doubles as field evidence.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_real_probe_agrees_with_a_direct_d3d12createdevice_call() {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
+        };
+
+        let module = unsafe {
+            LoadLibraryExA(
+                c"d3d12.dll".as_ptr().cast(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        assert!(
+            !module.is_null(),
+            "d3d12.dll ships with every supported Windows"
+        );
+        let symbol = unsafe { GetProcAddress(module, c"D3D12CreateDevice".as_ptr().cast()) }
+            .expect("d3d12.dll exports D3D12CreateDevice");
+        let create_device: D3d12CreateDevice = unsafe { std::mem::transmute(symbol) };
+        let hresult = unsafe {
+            create_device(
+                std::ptr::null_mut(),
+                D3D_FEATURE_LEVEL_11_0,
+                &IID_ID3D12_DEVICE,
+                std::ptr::null_mut(),
+            )
+        };
+        println!(
+            "D3D12CreateDevice(null adapter, 11_0, ID3D12Device, null ppDevice) -> 0x{hresult:08x}"
+        );
+        assert_ne!(hresult, 0, "a null ppDevice never yields S_OK");
+        assert!(
+            hresult == 1 || hresult < 0,
+            "expected S_FALSE or a failing HRESULT, got 0x{hresult:08x}"
+        );
+
+        let supported = hresult >= 0;
+        assert_eq!(has_directx12_adapter(), supported);
+        assert_eq!(
+            directml_provider_for_d3d12(has_directx12_adapter()),
+            supported.then_some(OnnxExecutionProvider::DirectMl)
+        );
+        println!("has_directx12_adapter() -> {supported}");
+    }
+
+    /// Every non-Windows target answers "no" without a probe, so auto-detect
+    /// reaches the shared Potion Code fallback rather than a backend that
+    /// cannot load.
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn non_windows_targets_never_report_a_directx12_adapter() {
+        assert!(!has_directx12_adapter());
+        assert_eq!(directml_provider_for_d3d12(has_directx12_adapter()), None);
+    }
+
+    /// Qwen optimizations must trigger on preset identity (ApiPresetId::Qwen),
+    /// not on display strings or model_id/base_url equality. Changing the
+    /// label text must not change behavior, and spoofing the label on a
+    /// different preset must not trigger Qwen-only paths. This pins the
+    /// single-shared-key prompt skip and the auto Generic protocol.
+    #[test]
+    fn qwen_optimizations_trigger_on_preset_identity_not_label_text() {
+        // Single-shared-key and auto-Generic helpers are pure over the id.
+        for (id, should_be_qwen) in [
+            (ApiPresetId::OpenAi, false),
+            (ApiPresetId::Jina, false),
+            (ApiPresetId::Voyage, false),
+            (ApiPresetId::Qwen, true),
+            (ApiPresetId::Custom, false),
         ] {
             assert_eq!(
-                directml_provider_for_adapters(unusable),
-                None,
-                "no usable DirectX 12 GPU here: {unusable:?}"
+                preset_uses_single_shared_key(id),
+                should_be_qwen,
+                "single-shared-key for {id:?}"
             );
+            assert_eq!(
+                preset_uses_auto_generic(id),
+                should_be_qwen,
+                "auto-Generic for {id:?}"
+            );
+            assert_eq!(id.is_qwen(), should_be_qwen, "is_qwen for {id:?}");
         }
+
+        // Round-trip: the canonical Qwen entry still round-trips through id.
+        let qwen = preset_by_id(ApiPresetId::Qwen);
+        assert_eq!(qwen.id, ApiPresetId::Qwen);
+        assert_eq!(qwen.label, "Qwen (OpenRouter)");
+        assert_eq!(qwen.embedding_model, "qwen/qwen3-embedding-8b");
+        assert_eq!(qwen.reranker_model, "qwen/qwen3-reranker-8b");
+        assert!(preset_uses_single_shared_key(qwen.id));
+        assert!(preset_uses_auto_generic(qwen.id));
+
+        // Label spoof: Qwen id with a fake label must still be treated as Qwen
+        // (proves we don't key on `preset.label == "Qwen (OpenRouter)"`).
+        let spoofed = ApiPreset {
+            id: ApiPresetId::Qwen,
+            label: "Totally Not Qwen",
+            hint: "spoofed",
+            embedding_base_url: "https://example.com/v1",
+            embedding_model: "fake",
+            reranker_base_url: "https://example.com/v1",
+            reranker_model: "fake",
+        };
+        assert!(preset_uses_single_shared_key(spoofed.id));
+        assert!(preset_uses_auto_generic(spoofed.id));
+
+        // Opposite spoof: Custom id whose label pretends to be Qwen must NOT
+        // be treated as Qwen (proves label text is ignored).
+        let fake_qwen = ApiPreset {
+            id: ApiPresetId::Custom,
+            label: "Qwen (OpenRouter)",
+            hint: "spoofed qwen label on wrong id",
+            embedding_base_url: "https://openrouter.ai/api/v1",
+            embedding_model: "qwen/qwen3-embedding-8b",
+            reranker_base_url: "https://openrouter.ai/api/v1",
+            reranker_model: "qwen/qwen3-reranker-8b",
+        };
+        assert!(!preset_uses_single_shared_key(fake_qwen.id));
+        assert!(!preset_uses_auto_generic(fake_qwen.id));
     }
 }

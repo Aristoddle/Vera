@@ -302,7 +302,7 @@ pub enum Commands {
     /// Index a codebase for search.
     #[command(long_about = "Index a codebase for search.\n\n\
                       Discovers source files (respecting .gitignore), parses them with \
-                      tree-sitter for 60+ languages, creates searchable chunks at symbol \
+                      tree-sitter for 61 languages, creates searchable chunks at symbol \
                       boundaries, generates embeddings using the current Vera mode, and \
                       stores everything in a local `.vera/` index directory.\n\n\
                       Use `vera setup` for Vera's built-in local models, or `vera setup \
@@ -553,8 +553,10 @@ pub enum Commands {
         #[command(flatten)]
         filters: crate::helpers::SearchFilterArgs,
 
-        /// Maximum number of results (default: 20).
-        #[arg(long, short = 'n')]
+        /// Maximum number of results (default: 20). A trailing bare `-n` is
+        /// accepted and treated as the default, since line numbers are
+        /// always printed.
+        #[arg(long, short = 'n', num_args = 0..=1, default_missing_value = "20")]
         limit: Option<usize>,
 
         /// Case-insensitive matching.
@@ -624,7 +626,7 @@ pub enum Commands {
                       retrieval.rrf_k                RRF fusion constant (default: 60)\n  \
                       retrieval.rerank_candidates    Reranker candidate count (default: 50)\n  \
                       retrieval.reranking_enabled    Enable reranking (default: false)\n  \
-                      retrieval.max_output_chars     Total output char budget (default: 12000)\n  \
+                      retrieval.max_output_chars     Total output char budget (default: 0 = unlimited)\n  \
                       embedding.batch_size           Embedding batch size (default: 128)\n  \
                       embedding.max_concurrent_requests  Concurrent API requests (default: 8)\n  \
                       embedding.timeout_secs         API timeout (default: 60)\n  \

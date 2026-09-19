@@ -87,6 +87,7 @@ fn compact_results_json(
             content,
             symbol_name: r.symbol_name.as_deref(),
             symbol_type: r.symbol_type.as_ref(),
+            part_index: r.part_index,
         });
     }
     serde_json::to_string(&compact)
@@ -1200,6 +1201,7 @@ mod tests {
             score: 1.0,
             symbol_name: Some(name.to_string()),
             symbol_type: None,
+            part_index: None,
         }
     }
 
@@ -1301,6 +1303,70 @@ mod tests {
     }
 
     #[test]
+    fn search_code_filters_path_or_semantics_match_both_islands() {
+        // VAL-FILTER-017/018: multiple --path / MCP path array OR semantics.
+        let filters = search_code_filters(
+            &serde_json::json!({
+                "path": ["src/video", "src/videoplayer/b.ts"],
+            }),
+            None,
+        );
+        assert_eq!(
+            filters.path_glob,
+            vec!["src/video".to_string(), "src/videoplayer/b.ts".to_string()]
+        );
+        // Verify predicate OR: each pattern matches its own file, not the bulk.
+        let video = vera_core::types::SearchResult {
+            file_path: "src/video/a.ts".to_string(),
+            line_start: 1,
+            line_end: 5,
+            content: "x".to_string(),
+            language: vera_core::types::Language::TypeScript,
+            score: 1.0,
+            symbol_name: None,
+            symbol_type: None,
+            part_index: None,
+        };
+        let videoplayer = vera_core::types::SearchResult {
+            file_path: "src/videoplayer/b.ts".to_string(),
+            line_start: 1,
+            line_end: 5,
+            content: "x".to_string(),
+            language: vera_core::types::Language::TypeScript,
+            score: 1.0,
+            symbol_name: None,
+            symbol_type: None,
+            part_index: None,
+        };
+        let audio = vera_core::types::SearchResult {
+            file_path: "src/audio/c.ts".to_string(),
+            line_start: 1,
+            line_end: 5,
+            content: "x".to_string(),
+            language: vera_core::types::Language::TypeScript,
+            score: 1.0,
+            symbol_name: None,
+            symbol_type: None,
+            part_index: None,
+        };
+        assert!(filters.matches(&video));
+        assert!(filters.matches(&videoplayer));
+        assert!(!filters.matches(&audio));
+        // Single-string form also works (CLI --path single value).
+        let single = search_code_filters(&serde_json::json!({"path": "src/video"}), None);
+        assert!(single.matches(&video));
+        assert!(!single.matches(&audio));
+    }
+
+    #[test]
+    fn search_code_filters_path_string_vs_array_parity() {
+        // Ensure string and single-element array produce identical filters.
+        let from_string = search_code_filters(&serde_json::json!({"path": "src/video"}), None);
+        let from_array = search_code_filters(&serde_json::json!({"path": ["src/video"]}), None);
+        assert_eq!(from_string.path_glob, from_array.path_glob);
+    }
+
+    #[test]
     fn regex_search_schema_stays_minimal() {
         let tools = tool_definitions();
         let regex_search = tools
@@ -1378,5 +1444,49 @@ mod tests {
         assert!(result.is_error);
         // Should mention no index found or similar.
         assert!(!result.content[0].text.is_empty());
+    }
+
+    #[test]
+    fn compact_results_json_carries_bare_plus_part_index_round_trips() {
+        let results = vec![
+            vera_core::types::SearchResult {
+                file_path: "src/mixer.tsx".to_string(),
+                line_start: 1,
+                line_end: 50,
+                content: "export const MixerConsole: React.FC = () => { part1 }".to_string(),
+                language: vera_core::types::Language::TypeScript,
+                score: 1.0,
+                symbol_name: Some("MixerConsole".to_string()),
+                symbol_type: Some(vera_core::types::SymbolType::Function),
+                part_index: Some(1),
+            },
+            vera_core::types::SearchResult {
+                file_path: "src/mixer.tsx".to_string(),
+                line_start: 51,
+                line_end: 100,
+                content: "part 2".to_string(),
+                language: vera_core::types::Language::TypeScript,
+                score: 0.9,
+                symbol_name: Some("MixerConsole".to_string()),
+                symbol_type: Some(vera_core::types::SymbolType::Function),
+                part_index: Some(2),
+            },
+        ];
+        let json = compact_results_json(&results, 10_000, false).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        for (idx, val) in arr.iter().enumerate() {
+            assert_eq!(val["symbol_name"], "MixerConsole");
+            assert_eq!(val["part_index"], (idx as u64) + 1);
+            // Bare name must round-trip through compact output: feeding it back
+            // to a definitions lookup would succeed if an index existed.
+            assert!(!val["symbol_name"].as_str().unwrap().contains(" (part "));
+        }
+        // Text display via same SearchResult keeps part numbers.
+        for r in &results {
+            let display = r.display_name().unwrap();
+            assert!(display.starts_with("MixerConsole (part "));
+        }
     }
 }

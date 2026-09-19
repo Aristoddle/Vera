@@ -130,6 +130,27 @@ impl SearchFilters {
         }
     }
 
+    /// Which of the active `--path` patterns match none of `files`.
+    ///
+    /// A pattern that matches nothing is indistinguishable in the output from a
+    /// query that genuinely has no results, and the two want different fixes.
+    /// Exposed so the CLI can say which pattern was the empty one rather than
+    /// guessing, and pure so it can be tested without an index.
+    pub fn path_patterns_matching_nothing<'a>(&'a self, files: &[impl AsRef<str>]) -> Vec<&'a str> {
+        if files.is_empty() {
+            return Vec::new();
+        }
+        self.path_glob
+            .iter()
+            .filter(|pattern| {
+                !files
+                    .iter()
+                    .any(|path| glob_matches(pattern, path.as_ref()))
+            })
+            .map(String::as_str)
+            .collect()
+    }
+
     /// Check whether a search result matches all active filters.
     pub fn matches(&self, result: &SearchResult) -> bool {
         if !self.matches_file(&result.file_path, result.language) {
@@ -171,7 +192,7 @@ impl SearchFilters {
 ///
 /// Supports common patterns: `*.rs`, `src/**/*.ts`, `**/test_*`.
 /// Does not support character classes or brace expansion.
-fn glob_matches(pattern: &str, path: &str) -> bool {
+pub(crate) fn glob_matches(pattern: &str, path: &str) -> bool {
     // Normalize separators.
     let pattern = pattern.replace('\\', "/");
     let path = path.replace('\\', "/");
@@ -226,6 +247,28 @@ pub fn directory_prefix_near_misses(patterns: &[String], paths: &[String]) -> Ve
         .collect()
 }
 
+/// The `/**` spelling to suggest for an unmatched pattern, if one makes sense.
+///
+/// Only patterns that look like a directory prefix get one. Appending `/**` to
+/// anything else produces a suggestion that cannot match: `*.rs/**` and
+/// `Makefile*/**` both ask for files beneath a directory of that name, and
+/// `src/**/` already ends in `**` once the trailing separator is normalized.
+///
+/// Separate from `path_filter_hint` so the classification can be tested
+/// without an index behind it.
+pub fn directory_pattern_suggestion(pattern: &str) -> Option<String> {
+    let trimmed = pattern.trim_end_matches(['/', '\\']);
+    let last_segment = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+
+    let looks_like_a_directory_prefix = trimmed.contains('*')
+        && !trimmed.ends_with("**")
+        // A literal directory name: no extension, and not itself a glob.
+        && !last_segment.contains('.')
+        && !last_segment.contains('*');
+
+    looks_like_a_directory_prefix.then(|| format!("`{trimmed}/**`"))
+}
+
 /// True when `pattern` fully matches a proper directory ancestor of `path`
 /// under the strict glob matcher, i.e. treating the pattern as a directory
 /// filter covers this path.
@@ -251,6 +294,142 @@ fn glob_matches_as_dir_prefix(pattern: &str, path: &str) -> bool {
         }
     }
     false
+}
+
+/// Bulk glob resolution reusing a single matcher instance per pattern.
+///
+/// Tests `distinct_paths` against `patterns` (OR semantics) with one
+/// `BulkGlobMatcher` reused across all paths. This avoids 10-20k
+/// allocations per filtered query and preserves the memoized failing-states
+/// mechanism across the loop, per the mission bulk-resolution convention.
+pub(crate) fn bulk_glob_allowed(patterns: &[String], distinct_paths: &[String]) -> Vec<bool> {
+    if patterns.is_empty() || distinct_paths.is_empty() {
+        return vec![false; distinct_paths.len()];
+    }
+    // Normalize patterns once (same rules as `glob_matches`).
+    let norm_patterns: Vec<Vec<u8>> = patterns
+        .iter()
+        .map(|p| {
+            let n = p.replace('\\', "/");
+            let n = n
+                .strip_prefix("./")
+                .unwrap_or(&n)
+                .trim_end_matches('/')
+                .to_string();
+            n.into_bytes()
+        })
+        .collect();
+    // Normalize paths once.
+    let norm_paths: Vec<Vec<u8>> = distinct_paths
+        .iter()
+        .map(|p| {
+            let n = p.replace('\\', "/");
+            let n = n.strip_prefix("./").unwrap_or(&n).to_string();
+            n.into_bytes()
+        })
+        .collect();
+    let mut out = vec![false; distinct_paths.len()];
+    let mut matcher = BulkGlobMatcher::new();
+    for (idx, path_bytes) in norm_paths.iter().enumerate() {
+        for pat_bytes in &norm_patterns {
+            if bulk_glob_matches(&mut matcher, pat_bytes, path_bytes) {
+                out[idx] = true;
+                break;
+            }
+            // Bare-directory fallback (no wildcards): `app/src` matches `app/src/**`.
+            if !pat_bytes.contains(&b'*')
+                && !pat_bytes.is_empty()
+                && path_bytes.starts_with(pat_bytes.as_slice())
+                && path_bytes.get(pat_bytes.len()) == Some(&b'/')
+            {
+                out[idx] = true;
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn bulk_glob_matches(matcher: &mut BulkGlobMatcher, pattern: &[u8], text: &[u8]) -> bool {
+    matcher.matches(pattern, text)
+}
+
+/// Reusable glob matcher that reuses its `dead` allocation across many texts
+/// for the same pattern family. One instance serves an entire distinct-path
+/// table (10-20k entries) without per-path allocation.
+struct BulkGlobMatcher {
+    dead: Vec<bool>,
+}
+
+impl BulkGlobMatcher {
+    fn new() -> Self {
+        Self { dead: Vec::new() }
+    }
+
+    fn matches(&mut self, pattern: &[u8], text: &[u8]) -> bool {
+        let needed = (pattern.len() + 1) * (text.len() + 1);
+        if self.dead.len() != needed {
+            self.dead.resize(needed, false);
+        }
+        self.dead.fill(false);
+        self.matches_inner(pattern, text, 0, 0)
+    }
+
+    fn offset(&self, text_len: usize, p: usize, t: usize) -> usize {
+        (text_len + 1) * p + t
+    }
+
+    fn matches_inner(&mut self, pattern: &[u8], text: &[u8], p: usize, t: usize) -> bool {
+        let cell = self.offset(text.len(), p, t);
+        if self.dead[cell] {
+            return false;
+        }
+        let matched = self.advance(pattern, text, p, t);
+        if !matched {
+            self.dead[cell] = true;
+        }
+        matched
+    }
+
+    fn advance(&mut self, pattern: &[u8], text: &[u8], p: usize, t: usize) -> bool {
+        if pattern[p..] == *b"**" {
+            return true;
+        }
+        if pattern[p..].starts_with(b"**/") {
+            let rest = p + 3;
+            if self.matches_inner(pattern, text, rest, t) {
+                return true;
+            }
+            for (i, byte) in text.iter().enumerate().skip(t) {
+                if *byte == b'/' && self.matches_inner(pattern, text, rest, i + 1) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if p == pattern.len() && t == text.len() {
+            return true;
+        }
+        if p == pattern.len() {
+            return false;
+        }
+        if pattern[p] == b'*' {
+            let rest = p + 1;
+            if self.matches_inner(pattern, text, rest, t) {
+                return true;
+            }
+            for (i, byte) in text.iter().enumerate().skip(t) {
+                if *byte == b'/' {
+                    break;
+                }
+                if self.matches_inner(pattern, text, rest, i + 1) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        t < text.len() && pattern[p] == text[t] && self.matches_inner(pattern, text, p + 1, t + 1)
+    }
 }
 
 /// Recursive glob matcher over byte suffixes with memoized failed states.
@@ -355,6 +534,17 @@ impl<'a> GlobMatcher<'a> {
     }
 }
 
+/// Compose the display form of a symbol name, appending ` (part N)` when needed.
+///
+/// This is the single source of truth for part suffix formation. Identity logic
+/// never decomposes a name; display always recomposes via this helper.
+pub fn display_symbol_name(bare: &str, part_index: Option<u32>) -> String {
+    match part_index {
+        Some(idx) => format!("{bare} (part {idx})"),
+        None => bare.to_string(),
+    }
+}
+
 /// A chunk of source code extracted from a parsed file.
 ///
 /// This is the fundamental unit that gets indexed, embedded, and retrieved.
@@ -376,9 +566,18 @@ pub struct Chunk {
     pub symbol_type: Option<SymbolType>,
     /// Name of the symbol (if applicable).
     pub symbol_name: Option<String>,
+    /// 1-based part index for split symbols, `None` for unsplit symbols and gap chunks.
+    pub part_index: Option<u32>,
 }
 
 impl Chunk {
+    /// Display name including part suffix when applicable.
+    pub fn display_name(&self) -> Option<String> {
+        self.symbol_name
+            .as_deref()
+            .map(|bare| display_symbol_name(bare, self.part_index))
+    }
+
     /// Convert the chunk into a search result with the given relevance score.
     pub(crate) fn into_search_result(self, score: f64) -> SearchResult {
         SearchResult {
@@ -390,6 +589,7 @@ impl Chunk {
             score,
             symbol_name: self.symbol_name,
             symbol_type: self.symbol_type,
+            part_index: self.part_index,
         }
     }
 }
@@ -825,6 +1025,7 @@ impl std::fmt::Display for SymbolType {
 /// Every field is always present in JSON serialization for schema consistency.
 /// `symbol_name` and `symbol_type` serialize as `null` when not applicable
 /// (e.g., for fallback/block chunks that don't correspond to a named symbol).
+/// `part_index` is `null` for unsplit symbols and a 1-based `u32` for split parts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
     /// Repository-relative file path.
@@ -843,6 +1044,17 @@ pub struct SearchResult {
     pub symbol_name: Option<String>,
     /// Symbol type (`null` if the result doesn't correspond to a typed symbol).
     pub symbol_type: Option<SymbolType>,
+    /// 1-based part index for split symbols, `null` for unsplit symbols.
+    pub part_index: Option<u32>,
+}
+
+impl SearchResult {
+    /// Display name including part suffix when applicable.
+    pub fn display_name(&self) -> Option<String> {
+        self.symbol_name
+            .as_deref()
+            .map(|bare| display_symbol_name(bare, self.part_index))
+    }
 }
 
 #[cfg(test)]
@@ -1236,6 +1448,7 @@ mod tests {
             language: Language::Rust,
             symbol_type: Some(SymbolType::Function),
             symbol_name: Some("main".to_string()),
+            part_index: None,
         };
         let json = serde_json::to_string(&chunk).unwrap();
         let deserialized: Chunk = serde_json::from_str(&json).unwrap();
@@ -1256,6 +1469,7 @@ mod tests {
             score: 0.95,
             symbol_name: None,
             symbol_type: None,
+            part_index: None,
         };
         let json = serde_json::to_string(&result).unwrap();
         // Null fields must be present (not omitted) for schema consistency.
@@ -1278,6 +1492,7 @@ mod tests {
             score: 0.95,
             symbol_name: Some("example".to_string()),
             symbol_type: Some(SymbolType::Function),
+            part_index: None,
         };
         let json = serde_json::to_string(&result).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -1296,6 +1511,7 @@ mod tests {
             score: 0.9,
             symbol_name: Some("foo".to_string()),
             symbol_type: Some(SymbolType::Function),
+            part_index: None,
         };
         let without_symbols = SearchResult {
             file_path: "b.rs".to_string(),
@@ -1306,6 +1522,7 @@ mod tests {
             score: 0.5,
             symbol_name: None,
             symbol_type: None,
+            part_index: None,
         };
 
         let json_with: serde_json::Value =
@@ -1341,6 +1558,7 @@ mod tests {
             score: 1.0,
             symbol_name: sym_name.map(|s| s.to_string()),
             symbol_type: sym_type,
+            part_index: None,
         }
     }
 
@@ -1560,6 +1778,7 @@ mod tests {
             score: 1.0,
             symbol_name: None,
             symbol_type: None,
+            part_index: None,
         };
         assert!(!filters.matches(&generated));
     }
@@ -1909,5 +2128,268 @@ mod tests {
         // Patterns are checked per pattern; an empty pattern list stays empty.
         let files = vec!["crates/vera-core/src/types.rs".to_string()];
         assert!(directory_prefix_near_misses(&[], &files).is_empty());
+    }
+
+    // ── path_patterns_matching_nothing + directory_pattern_suggestion (#250) ──
+
+    #[test]
+    fn path_patterns_matching_nothing_names_only_the_empty_ones() {
+        let files = vec![
+            "crates/vera-core/src/lib.rs".to_string(),
+            "docs/guide.md".to_string(),
+        ];
+
+        // The wildcard-free directory pattern matches via the prefix fallback,
+        // the wildcarded one matches no file at all. Both spellings look the
+        // same to a user, which is why the empty one has to be named.
+        let filters = SearchFilters {
+            path_glob: vec![
+                "crates/vera-core/src".to_string(),
+                "crates/*/src".to_string(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            filters.path_patterns_matching_nothing(&files),
+            vec!["crates/*/src"]
+        );
+
+        // Nothing to report when every pattern matched something: a genuinely
+        // empty result set must stay quiet.
+        let ok = SearchFilters {
+            path_glob: vec!["crates/**/*.rs".to_string(), "docs/*.md".to_string()],
+            ..Default::default()
+        };
+        assert!(ok.path_patterns_matching_nothing(&files).is_empty());
+
+        // An empty index is not the filter's doing: every pattern would look
+        // unmatched and the note would blame the wrong thing.
+        let empty: Vec<String> = Vec::new();
+        assert!(filters.path_patterns_matching_nothing(&empty).is_empty());
+
+        // And no filter means nothing to say.
+        assert!(
+            SearchFilters::default()
+                .path_patterns_matching_nothing(&files)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn path_patterns_matching_nothing_literal_no_match() {
+        let files = vec!["src/main.rs".to_string(), "src/lib.rs".to_string()];
+        let filters = SearchFilters {
+            path_glob: vec!["src/auth.rs".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            filters.path_patterns_matching_nothing(&files),
+            vec!["src/auth.rs"]
+        );
+        // Exact literal that exists matches.
+        let ok = SearchFilters {
+            path_glob: vec!["src/main.rs".to_string()],
+            ..Default::default()
+        };
+        assert!(ok.path_patterns_matching_nothing(&files).is_empty());
+    }
+
+    #[test]
+    fn path_patterns_matching_nothing_wildcard_match() {
+        let files = vec![
+            "src/main.rs".to_string(),
+            "src/lib.rs".to_string(),
+            "tests/test_auth.py".to_string(),
+        ];
+        // Wildcard that matches at least one file is not reported.
+        let wildcard_ok = SearchFilters {
+            path_glob: vec!["src/*.rs".to_string()],
+            ..Default::default()
+        };
+        assert!(
+            wildcard_ok
+                .path_patterns_matching_nothing(&files)
+                .is_empty()
+        );
+
+        // Wildcard that matches nothing is reported.
+        let wildcard_miss = SearchFilters {
+            path_glob: vec!["src/*.py".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            wildcard_miss.path_patterns_matching_nothing(&files),
+            vec!["src/*.py"]
+        );
+
+        // Single-segment `*` must not cross directory boundary.
+        let deep = SearchFilters {
+            path_glob: vec!["src/*".to_string()],
+            ..Default::default()
+        };
+        // src/* matches src/main.rs but not deeper; still considered a match
+        // because at least one file matched, so nothing to report.
+        assert!(deep.path_patterns_matching_nothing(&files).is_empty());
+
+        // But with only deep files, src/* matches nothing.
+        let only_deep = vec!["src/a/b/c.rs".to_string()];
+        assert_eq!(
+            deep.path_patterns_matching_nothing(&only_deep),
+            vec!["src/*"]
+        );
+    }
+
+    #[test]
+    fn path_patterns_matching_nothing_recursive_doublestar() {
+        let files = vec![
+            "src/a/b/c.rs".to_string(),
+            "src/main.rs".to_string(),
+            "crates/vera-core/src/lib.rs".to_string(),
+        ];
+        // ** matches any depth.
+        let rec = SearchFilters {
+            path_glob: vec!["src/**".to_string()],
+            ..Default::default()
+        };
+        assert!(rec.path_patterns_matching_nothing(&files).is_empty());
+
+        let any_rs = SearchFilters {
+            path_glob: vec!["**/*.rs".to_string()],
+            ..Default::default()
+        };
+        assert!(any_rs.path_patterns_matching_nothing(&files).is_empty());
+
+        // Non-matching recursive still reported.
+        let miss = SearchFilters {
+            path_glob: vec!["**/*.py".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(miss.path_patterns_matching_nothing(&files), vec!["**/*.py"]);
+
+        // Standalone ** matches everything, never reported.
+        let all = SearchFilters {
+            path_glob: vec!["**".to_string()],
+            ..Default::default()
+        };
+        assert!(all.path_patterns_matching_nothing(&files).is_empty());
+    }
+
+    #[test]
+    fn path_patterns_matching_nothing_multi_pattern_returns_only_misses() {
+        let files = vec![
+            "crates/vera-core/src/lib.rs".to_string(),
+            "docs/guide.md".to_string(),
+            "src/main.rs".to_string(),
+        ];
+        let filters = SearchFilters {
+            path_glob: vec![
+                "crates/**/*.rs".to_string(), // matches
+                "src/*.py".to_string(),       // misses
+                "docs/*.md".to_string(),      // matches
+                "nonexistent/**".to_string(), // misses
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            filters.path_patterns_matching_nothing(&files),
+            vec!["src/*.py", "nonexistent/**"]
+        );
+
+        // All miss.
+        let all_miss = SearchFilters {
+            path_glob: vec!["a/*.rs".to_string(), "b/*.py".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            all_miss.path_patterns_matching_nothing(&files),
+            vec!["a/*.rs", "b/*.py"]
+        );
+
+        // All match.
+        let all_match = SearchFilters {
+            path_glob: vec!["crates/**/*.rs".to_string(), "docs/*.md".to_string()],
+            ..Default::default()
+        };
+        assert!(all_match.path_patterns_matching_nothing(&files).is_empty());
+    }
+
+    #[test]
+    fn path_patterns_matching_nothing_bare_directory_prefix_fallback() {
+        let files = vec![
+            "app/src/foo.ts".to_string(),
+            "app/src/bar/baz.rs".to_string(),
+        ];
+        // Bare directory without wildcard matches via prefix fallback.
+        let bare = SearchFilters {
+            path_glob: vec!["app/src".to_string()],
+            ..Default::default()
+        };
+        assert!(bare.path_patterns_matching_nothing(&files).is_empty());
+
+        let files2 = vec!["crates/vera-core/src/lib.rs".to_string()];
+        let filters = SearchFilters {
+            path_glob: vec!["crates/*/src".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            filters.path_patterns_matching_nothing(&files2),
+            vec!["crates/*/src"]
+        );
+    }
+
+    #[test]
+    fn directory_pattern_suggestion_only_for_directory_shaped_patterns() {
+        // The case the hint exists for: a wildcarded directory prefix, which
+        // matches no file on its own.
+        assert_eq!(
+            directory_pattern_suggestion("crates/*/src").as_deref(),
+            Some("`crates/*/src/**`")
+        );
+        // A trailing separator is normalized, not carried into the suggestion.
+        assert_eq!(
+            directory_pattern_suggestion("crates/*/src/").as_deref(),
+            Some("`crates/*/src/**`")
+        );
+        assert_eq!(
+            directory_pattern_suggestion("crates/*/src\\").as_deref(),
+            Some("`crates/*/src/**`")
+        );
+
+        // Everything below would produce a suggestion that cannot match.
+        for pattern in [
+            "*.rs",        // extension glob: `*.rs/**` wants files under a dir named `*.rs`
+            "src/*.ts",    // same, with a prefix
+            "Makefile*",   // extensionless file glob, still not a directory
+            "src/**",      // already recursive
+            "src/**/",     // already recursive, with a trailing separator
+            "crates/*",    // last segment is itself a glob, not a directory name
+            "src",         // no wildcard: the prefix fallback already covers it
+            "src/auth.rs", // file with extension
+            "a/b/c",       // no wildcard
+        ] {
+            assert_eq!(
+                directory_pattern_suggestion(pattern),
+                None,
+                "{pattern} must not get a `/**` suggestion"
+            );
+        }
+    }
+
+    #[test]
+    fn directory_pattern_suggestion_wildcard_directory_variants() {
+        assert_eq!(
+            directory_pattern_suggestion("src/*/auth").as_deref(),
+            Some("`src/*/auth/**`")
+        );
+        assert_eq!(
+            directory_pattern_suggestion("a/**/b/c").as_deref(),
+            Some("`a/**/b/c/**`")
+        );
+        // Last segment contains dot -> file-like, no suggestion
+        assert_eq!(directory_pattern_suggestion("src/*.rs"), None);
+        assert_eq!(directory_pattern_suggestion("src/auth/*.rs"), None);
+        // Last segment is glob -> no suggestion
+        assert_eq!(directory_pattern_suggestion("src/*"), None);
+        assert_eq!(directory_pattern_suggestion("src/a/*"), None);
     }
 }

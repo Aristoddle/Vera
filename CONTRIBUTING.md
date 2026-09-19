@@ -7,6 +7,7 @@ Rust 1.88+ required (see `Cargo.toml` `rust-version` for exact MSRV).
 ```bash
 git clone https://github.com/VeraTools/Vera.git
 cd Vera
+bash scripts/bootstrap-vendored-grammars.sh  # Downloads the vendored tree-sitter grammars used by CI.
 cargo build
 ```
 
@@ -20,7 +21,7 @@ cargo test -p vera-core      # core crate only
 ## Lint & Format
 
 ```bash
-cargo clippy --workspace -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 

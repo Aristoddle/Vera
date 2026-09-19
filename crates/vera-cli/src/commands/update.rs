@@ -8,7 +8,10 @@ use anyhow::{Context, bail};
 use vera_core::config::InferenceBackend;
 use vera_core::indexing::{UpdateOptions, UpdateProgress};
 
-use crate::helpers::{cancel_task_on_signal, wait_for_interrupt};
+use crate::helpers::{
+    cancel_task_on_signal, finalize_progress_ui, handle_embedding_done, render_embed_display,
+    stop_embed_spinner_on_parsing_done, wait_for_interrupt,
+};
 use crate::state;
 
 pub struct CommandOptions {
@@ -44,6 +47,22 @@ pub fn run(path: &str, json_output: bool, options: CommandOptions) -> anyhow::Re
              Hint: vera update expects a directory path, not a file."
         );
     }
+    // Read commands resolve an ancestor `.vera/` index so they work from
+    // subdirectories; update must operate on the same root or it would
+    // rebuild `<subdir>/.vera` as a nested partial index that shadows the
+    // real one for that subtree. Canonicalize first so the walk sees real
+    // parents instead of the raw CLI path's lexical parents ("." would
+    // never walk past the empty path).
+    let start = repo_path.canonicalize()?;
+    let repo_path = match crate::helpers::find_index_root(&start) {
+        Some(root) => {
+            if root != start {
+                eprintln!("note: using index at {}", root.display());
+            }
+            root
+        }
+        None => repo_path.to_path_buf(),
+    };
 
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| anyhow::anyhow!("failed to create async runtime: {e}"))?;
@@ -102,58 +121,82 @@ pub fn run(path: &str, json_output: bool, options: CommandOptions) -> anyhow::Re
     let operation_cancellation = cancellation.clone();
     let summary = if show_progress {
         let multi = cliclack::multi_progress("Updating...");
-        let spinner = Arc::new(multi.add(cliclack::spinner()));
-        spinner.start("Discovering files...");
-        let embed_bar: Arc<cliclack::ProgressBar> = Arc::new(multi.add(cliclack::progress_bar(0)));
-        let embed_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let parse_spinner = Arc::new(multi.add(cliclack::spinner()));
+        parse_spinner.start("Discovering files...");
 
-        let spinner_ref = Arc::clone(&spinner);
-        let embed_bar_ref = embed_bar.clone();
-        let embed_started_ref = embed_started.clone();
+        // Honest denominator for update as well: reuse the same
+        // open-ended vs fixed-total contract. The incremental pipeline
+        // normally parses all changed files before embedding, so the
+        // first embedding is already determinate, but the tracker handles
+        // the general case (and documents the contract) without ever
+        // showing a growing denominator as a fixed total.
+        let tracker = Arc::new(std::sync::Mutex::new(
+            vera_core::indexing::progress::UpdateProgressTracker::new(),
+        ));
+        let embed_spinner: Arc<std::sync::Mutex<Option<Arc<cliclack::ProgressBar>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let embed_bar: Arc<std::sync::Mutex<Option<Arc<cliclack::ProgressBar>>>> =
+            Arc::new(std::sync::Mutex::new(None));
 
-        let on_progress = move |event: UpdateProgress| match event {
-            UpdateProgress::DiscoveryDone { file_count } => {
-                spinner_ref.stop(format!("Discovered {file_count} files"));
-                spinner_ref.start("Classifying changes...");
-            }
-            UpdateProgress::ClassificationDone {
-                modified,
-                added,
-                deleted,
-                unchanged,
-                deferred,
-            } => {
-                spinner_ref.stop(format!(
-                    "Changes: {added} added, {modified} modified, {deleted} deleted; \
-                     {unchanged} unchanged, {deferred} deferred"
-                ));
-                spinner_ref.start("Parsing changed files...");
-            }
-            UpdateProgress::ParsingDone {
-                file_count,
-                chunk_count,
-            } => {
-                spinner_ref.stop(format!(
-                    "Parsed {file_count} changed files into {chunk_count} chunks"
-                ));
-            }
-            UpdateProgress::EmbeddingProgress { done, total } => {
-                if !embed_started_ref.load(std::sync::atomic::Ordering::Relaxed) {
-                    embed_started_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                    embed_bar_ref.set_length(total as u64);
-                    embed_bar_ref.start("Generating embeddings...");
+        let parse_spinner_ref = Arc::clone(&parse_spinner);
+        let tracker_ref = Arc::clone(&tracker);
+        let embed_spinner_ref = Arc::clone(&embed_spinner);
+        let embed_bar_ref = Arc::clone(&embed_bar);
+        let multi_ref = multi.clone();
+
+        let on_progress = move |event: UpdateProgress| {
+            let display = {
+                let mut guard = tracker_ref.lock().unwrap();
+                guard.handle(&event)
+            };
+            match event {
+                UpdateProgress::DiscoveryDone { file_count } => {
+                    parse_spinner_ref.stop(format!("Discovered {file_count} files"));
+                    parse_spinner_ref.start("Classifying changes...");
                 }
-                embed_bar_ref.set_position(done as u64);
-                embed_bar_ref.set_message(format!("Generating embeddings ({done}/{total})"));
-            }
-            UpdateProgress::EmbeddingDone { count } => {
-                if embed_started_ref.load(std::sync::atomic::Ordering::Relaxed) {
-                    embed_bar_ref.stop(format!("Generated {count} embeddings"));
+                UpdateProgress::ClassificationDone {
+                    modified,
+                    added,
+                    deleted,
+                    unchanged,
+                    deferred,
+                } => {
+                    parse_spinner_ref.stop(format!(
+                        "Changes: {added} added, {modified} modified, {deleted} deleted; \
+                         {unchanged} unchanged, {deferred} deferred"
+                    ));
+                    parse_spinner_ref.start("Parsing changed files...");
                 }
-                spinner_ref.start("Writing index updates...");
-            }
-            UpdateProgress::StorageDone => {
-                spinner_ref.stop("Wrote index updates");
+                UpdateProgress::ParsingDone {
+                    file_count,
+                    chunk_count,
+                } => {
+                    parse_spinner_ref.stop(format!(
+                        "Parsed {file_count} changed files into {chunk_count} chunks"
+                    ));
+                    stop_embed_spinner_on_parsing_done(
+                        &embed_spinner_ref,
+                        format!(
+                            "Parsed {file_count} changed files into {chunk_count} chunks — finalizing embeddings..."
+                        ),
+                    );
+                }
+                UpdateProgress::EmbeddingProgress { .. } => {
+                    render_embed_display(display, &embed_spinner_ref, &embed_bar_ref, &multi_ref);
+                }
+                UpdateProgress::EmbeddingDone { .. } => {
+                    let is_done = matches!(
+                        display,
+                        Some(vera_core::indexing::progress::EmbedDisplay::Done { .. })
+                    );
+                    handle_embedding_done(display, &embed_spinner_ref, &embed_bar_ref, &multi_ref);
+                    if is_done {
+                        parse_spinner_ref.start("Writing index updates...");
+                    }
+                }
+                UpdateProgress::StorageDone => {
+                    parse_spinner_ref.stop("Wrote index updates");
+                }
             }
         };
 
@@ -172,7 +215,7 @@ pub fn run(path: &str, json_output: bool, options: CommandOptions) -> anyhow::Re
             .await
         });
         let result = rt.block_on(cancel_task_on_signal(task, signal, cancellation, "update"));
-        multi.stop();
+        finalize_progress_ui(&result, &parse_spinner, &embed_spinner, &embed_bar, &multi);
         result.context("update failed")?
     } else {
         let task_repo_path = repo_path.to_path_buf();

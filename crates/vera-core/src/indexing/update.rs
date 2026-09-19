@@ -318,6 +318,9 @@ where
         );
     }
 
+    let _index_lock = crate::indexing::lock::IndexLock::acquire_blocking_for_index_dir(&idx_dir)
+        .context("failed to acquire index lock")?;
+
     info!(path = %repo_root.display(), "starting incremental update");
 
     // ── 2. Discover current files on disk ────────────────────────
@@ -332,6 +335,18 @@ where
     let metadata_path = idx_dir.join("metadata.db");
     let metadata_store =
         MetadataStore::open(&metadata_path).context("failed to open metadata store")?;
+
+    // Index format version must match: legacy suffixed rows (v1) are never silently reused.
+    if !crate::indexing::freshness::index_format_is_current(&metadata_store) {
+        bail!(
+            "Index format version mismatch (expected {}, found {:?}). Run `vera index {}` to rebuild the index.",
+            crate::indexing::freshness::INDEX_FORMAT_VERSION,
+            metadata_store
+                .get_index_meta(crate::indexing::freshness::INDEX_FORMAT_VERSION_KEY)
+                .unwrap_or(None),
+            repo_root.display()
+        );
+    }
 
     let mut stored_dim = config.embedding.max_stored_dim;
 
@@ -1008,5 +1023,80 @@ mod regression_tests {
 
         let freshness = detect_staleness(dir.path(), &config.indexing).unwrap();
         assert_eq!(freshness.files_modified, 1);
+    }
+
+    #[tokio::test]
+    async fn update_with_shifted_split_boundaries_leaves_no_orphan_rows() {
+        let dir = tempdir().unwrap();
+        // Create a large function with 500 lines (splits into 3 parts with max 200)
+        let large: String = {
+            let mut s = String::from("fn huge() {\n");
+            for i in 0..498 {
+                s.push_str(&format!("    let x{i} = {i};\n"));
+            }
+            s.push_str("}\n");
+            s
+        };
+        std::fs::write(dir.path().join("huge.rs"), &large).unwrap();
+        let provider = MockProvider::new(8);
+        let config = VeraConfig::default();
+        index_repository(dir.path(), &provider, &config, "mock-model")
+            .await
+            .unwrap();
+        let idx = index_dir(&dir.path().canonicalize().unwrap());
+        let meta_path = idx.join("metadata.db");
+        let store = crate::storage::metadata::MetadataStore::open(&meta_path).unwrap();
+        let before: Vec<_> = store.get_chunks_by_file("huge.rs").unwrap();
+        assert!(
+            before.len() > 2,
+            "should split into >2 parts, got {}",
+            before.len()
+        );
+        for c in &before {
+            assert_eq!(c.symbol_name.as_deref(), Some("huge"));
+            assert!(c.part_index.is_some());
+        }
+
+        // Modify to 250 lines (splits into 2 parts)
+        let smaller: String = {
+            let mut s = String::from("fn huge() {\n");
+            for i in 0..248 {
+                s.push_str(&format!("    let x{i} = {i};\n"));
+            }
+            s.push_str("}\n");
+            s
+        };
+        std::fs::write(dir.path().join("huge.rs"), &smaller).unwrap();
+        update_repository(dir.path(), &provider, &config, "mock-model")
+            .await
+            .unwrap();
+        let store = crate::storage::metadata::MetadataStore::open(&meta_path).unwrap();
+        let after: Vec<_> = store.get_chunks_by_file("huge.rs").unwrap();
+        assert!(!after.is_empty() && after.len() < before.len());
+        // No orphan: all remaining chunks have part_index sequential 1..k and same bare name
+        for (idx, c) in after.iter().enumerate() {
+            assert_eq!(c.symbol_name.as_deref(), Some("huge"));
+            assert_eq!(c.part_index, Some((idx as u32) + 1));
+        }
+        // Strengthened orphan check: assert the exact remaining chunk-ID set.
+        // Before the fix this test used `!id.ends_with(":3")` which never matches
+        // line-count split IDs (`huge.rs:0`/`:1`/`:2`), so an orphan row `:2`
+        // after a 3→2 shrink would pass silently. Now we assert the full set.
+        assert_eq!(
+            after.len(),
+            2,
+            "250-line huge should now be exactly 2 parts, was {} before",
+            before.len()
+        );
+        let ids: std::collections::HashSet<&str> = after.iter().map(|c| c.id.as_str()).collect();
+        let expected: std::collections::HashSet<&str> =
+            ["huge.rs:0", "huge.rs:1"].into_iter().collect();
+        assert_eq!(
+            ids, expected,
+            "orphan check: remaining chunk IDs must be exactly {expected:?}, got {ids:?}"
+        );
+        // This exact-set assertion demonstrably fails if an orphan row is injected:
+        // e.g. `store.insert_chunks(&[orphan_chunk with id huge.rs:2])` before the
+        // `after` read would make `after.len()==3` and `ids` contain `:2`, failing both.
     }
 }

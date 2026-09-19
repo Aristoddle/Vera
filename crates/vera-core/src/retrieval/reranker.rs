@@ -13,13 +13,21 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::chunk_text::{file_name, normalize_path_tokens};
+use crate::config::{RerankerProtocol, RetrievalConfig};
 use crate::retrieval::ranking::file_role_label;
 use crate::types::SearchResult;
+
+/// The exact wire field name for reranker task instructions on supported
+/// protocols (vLLM `/rerank` and OpenRouter Qwen reranker). Pinned by
+/// pre-coding research against vLLM 2024+ docs (`/rerank` `instruction`
+/// parameter, see `docs.vllm.ai/models/pooling_models/scoring`
+/// Cohere Rerank API `instruction` field).
+pub const RERANKER_INSTRUCTION_FIELD: &str = "instruction";
 
 // ── Error types ──────────────────────────────────────────────────────
 
@@ -191,26 +199,26 @@ pub struct ApiReranker {
     config: RerankerConfig,
     pub(crate) max_rerank_batch: usize,
     max_document_chars: usize,
-    /// Whether the configured base URL points at Voyage AI.
-    ///
-    /// Voyage's `/rerank` accepts `top_k` instead of the `top_n` field
-    /// used by SiliconFlow, Jina, Cohere, and the rest of the OpenAI-style
-    /// rerank ecosystem. Detected once at construction; mirrors the
-    /// embedding-side detection in `embedding/provider.rs`.
-    is_voyage: bool,
+    protocol: RerankerProtocol,
+    endpoint_path: Option<String>,
+    task_instruction: Option<String>,
+    task_field: Option<String>,
+    return_documents: Option<bool>,
+    /// Legacy `is_voyage` view for backward compat tests; kept in sync with `protocol`.
+    #[allow(dead_code)]
+    pub(crate) is_voyage: bool,
 }
 
 impl ApiReranker {
     /// Create a new API-based reranker from configuration.
     ///
-    /// This preserves the original constructor contract by resolving the
-    /// batch size from `VERA_MAX_RERANK_BATCH` (defaulting to 20).
+    /// This preserves the original constructor contract by resolving
+    /// configuration from `VeraConfig::default()` (which itself reads the
+    /// legacy `VERA_MAX_RERANK_*` env overrides for its defaults). Explicit
+    /// `RetrievalConfig` values remain authoritative per `aae94f7`.
     pub fn new(config: RerankerConfig) -> Result<Self> {
-        let max_rerank_batch = std::env::var("VERA_MAX_RERANK_BATCH")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(20);
-        Self::new_with_max_rerank_batch(config, max_rerank_batch)
+        let retrieval = crate::config::VeraConfig::default().retrieval;
+        Self::from_configs(config, &retrieval)
     }
 
     /// Create a new API-based reranker with an explicit batch size.
@@ -218,33 +226,76 @@ impl ApiReranker {
     /// `max_rerank_batch` is the caller's resolved `retrieval.max_rerank_batch`.
     /// It is a parameter rather than an environment lookup so that the value
     /// in `~/.vera/config.json` is the one actually used; 0 disables batching.
+    /// Other retrieval fields are sourced from `VeraConfig::default()` for the
+    /// legacy static path, preserving env-honored defaults but keeping config
+    /// authoritative when an explicit retrieval config is used via
+    /// `from_configs`.
     pub fn new_with_max_rerank_batch(
         config: RerankerConfig,
         max_rerank_batch: usize,
     ) -> Result<Self> {
+        let mut retrieval = crate::config::VeraConfig::default().retrieval;
+        retrieval.max_rerank_batch = max_rerank_batch;
+        Self::from_configs(config, &retrieval)
+    }
+
+    /// Create an API reranker from both the low-level `RerankerConfig`
+    /// (credentials + base URL) and the persisted `RetrievalConfig`
+    /// (protocol, endpoint path, instruction, budgets, timeouts).
+    ///
+    /// This is the authoritative construction path for the dynamic
+    /// retrieval pipeline (`retrieval.max_rerank_batch` per `aae94f7` and
+    /// all other retrieval reranker keys config-authoritative, env only
+    /// via serde defaults).
+    pub fn from_configs(mut config: RerankerConfig, retrieval: &RetrievalConfig) -> Result<Self> {
         crate::init_tls();
-        let max_document_chars = std::env::var("VERA_MAX_RERANK_DOC_CHARS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4800);
+
+        // Retrieval config is the source of truth for these tunables;
+        // apply them to the low-level config so retries/timeouts honour
+        // persisted settings. Explicit retrieval values win over any
+        // env-derived defaults inside `RerankerConfig::from_env`.
+        config.timeout = Duration::from_secs(retrieval.reranker_timeout_secs);
+        config.max_retries = retrieval.reranker_max_retries;
+        config.rate_limit_wait_cap = retrieval
+            .reranker_rate_limit_wait_secs
+            .map(Duration::from_secs);
+
         let client = reqwest::Client::builder()
             .timeout(config.timeout)
             .build()
             .context("failed to create HTTP client for reranker")?;
 
-        let is_voyage = is_voyage_base_url(&config.base_url);
+        let protocol = resolve_protocol(retrieval, &config.base_url);
+        let is_voyage = protocol == RerankerProtocol::Voyage;
 
         Ok(Self {
             client,
             config,
-            max_rerank_batch,
-            max_document_chars,
+            max_rerank_batch: retrieval.max_rerank_batch,
+            max_document_chars: retrieval.reranker_max_doc_chars,
+            protocol,
+            endpoint_path: retrieval.reranker_endpoint_path.clone(),
+            task_instruction: retrieval.reranker_task_instruction.clone(),
+            task_field: retrieval.reranker_task_field.clone(),
+            return_documents: retrieval.reranker_return_documents,
             is_voyage,
         })
     }
 
     /// Build the rerank endpoint URL.
     fn endpoint_url(&self) -> String {
+        if let Some(path) = &self.endpoint_path {
+            let base = self.config.base_url.trim_end_matches('/');
+            // Configured path is used verbatim (leading `/` required).
+            // If a hand-edited config omits the `/`, normalize defensively
+            // so the URL does not become `{base}v1/rerank`.
+            let normalized = if path.starts_with('/') {
+                path.clone()
+            } else {
+                format!("/{path}")
+            };
+            return format!("{base}{normalized}");
+        }
         let base = self.config.base_url.trim_end_matches('/');
         format!("{base}/rerank")
     }
@@ -258,17 +309,18 @@ impl ApiReranker {
         cancel: &CancellationToken,
     ) -> Result<Vec<RerankScore>, RerankerError> {
         let url = self.endpoint_url();
-        let top = if self.is_voyage {
-            TopLimit::TopK { top_k: top_n }
-        } else {
-            TopLimit::TopN { top_n }
+        let top = match self.protocol {
+            RerankerProtocol::Voyage => TopLimit::TopK { top_k: top_n },
+            RerankerProtocol::Generic => TopLimit::TopN { top_n },
         };
+        let instruction = self.effective_instruction();
         let body = RerankRequest {
             model: &self.config.model_id,
             query,
             documents,
             top,
-            return_documents: Some(false),
+            return_documents: self.return_documents,
+            instruction,
         };
 
         let mut last_err = None;
@@ -298,11 +350,12 @@ impl ApiReranker {
             match request {
                 Ok(scores) => return Ok(scores),
                 Err(e) => {
-                    // Don't retry auth errors.
-                    if matches!(e, RerankerError::AuthError { .. }) {
+                    // Don't retry auth errors or permanent 4xx (400,401,403,404,422).
+                    // Only connection/timeout, 408, 429, and 5xx are transient.
+                    if matches!(e, RerankerError::AuthError { .. }) || !is_retryable_error(&e) {
                         return Err(e);
                     }
-                    warn!(
+                    debug!(
                         attempt = attempt + 1,
                         max = self.config.max_retries + 1,
                         error = %e,
@@ -400,13 +453,18 @@ impl ApiReranker {
                     message: format!("failed to parse reranker response: {e}"),
                 })?;
 
-        // Convert to RerankScore, sorted by relevance_score descending.
+        // Convert to RerankScore, skipping entries without a recognized score field
+        // (VAL-RERANK-016: missing score handled via shortfall path, not error).
+        // Echoed document field is tolerated and never replaces local documents.
         let mut scores: Vec<RerankScore> = resp
             .results
             .into_iter()
-            .map(|r| RerankScore {
-                index: r.index,
-                relevance_score: r.relevance_score,
+            .filter_map(|r| {
+                let score = r.relevance_score?;
+                Some(RerankScore {
+                    index: r.index,
+                    relevance_score: score,
+                })
             })
             .collect();
 
@@ -669,43 +727,93 @@ fn sanitize_error_message(msg: &str) -> String {
 
 /// Truncate a document to at most `max_chars` characters, cutting at the last
 /// newline boundary to avoid splitting mid-line. Documents within the limit
-/// are returned as-is (zero-copy path).
+/// are returned as-is (zero-copy path). `max_chars` is a **char** budget
+/// (Unicode scalar count), matching `RetrievalConfig::reranker_max_doc_chars`.
 fn truncate_document(doc: &str, max_chars: usize) -> String {
-    if max_chars == 0 || doc.len() <= max_chars {
+    if max_chars == 0 {
         return doc.to_string();
     }
-    // Find the last char boundary at or before max_chars.
-    let mut end = max_chars.min(doc.len());
-    while end > 0 && !doc.is_char_boundary(end) {
-        end -= 1;
+    // Single-pass traversal: capture the byte offset of the truncation
+    // boundary and remember the last newline within the budget so we
+    // avoid a second scan and an extra `chars().count()`.
+    let mut last_nl: Option<usize> = None;
+    let mut byte_end: Option<usize> = None;
+    for (char_idx, (byte_idx, ch)) in doc.char_indices().enumerate() {
+        if char_idx >= max_chars {
+            byte_end = Some(byte_idx);
+            break;
+        }
+        if ch == '\n' {
+            last_nl = Some(byte_idx);
+        }
     }
-    let slice = &doc[..end];
-    match slice.rfind('\n') {
-        Some(pos) => slice[..pos].to_string(),
-        None => slice.to_string(),
+    let Some(end) = byte_end else {
+        // `char_count == actual char length <= max_chars` — no truncation.
+        return doc.to_string();
+    };
+    // `end` is the byte offset of the first char beyond the budget.
+    debug_assert!(doc.is_char_boundary(end));
+    if let Some(pos) = last_nl {
+        // `last_nl` was recorded within the budget, so `pos < end`.
+        doc[..pos].to_string()
+    } else {
+        doc[..end].to_string()
     }
 }
 
 // ── API request/response types ───────────────────────────────────────
 
-#[derive(Serialize)]
 struct RerankRequest<'a> {
     model: &'a str,
     query: &'a str,
     documents: &'a [String],
-    #[serde(flatten)]
     top: TopLimit,
-    #[serde(skip_serializing_if = "Option::is_none")]
     return_documents: Option<bool>,
+    instruction: Option<Instruction<'a>>,
+}
+
+struct Instruction<'a> {
+    field: &'a str,
+    value: &'a str,
+}
+
+impl<'a> serde::Serialize for RerankRequest<'a> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut len = 4; // model, query, documents, top
+        if self.return_documents.is_some() {
+            len += 1;
+        }
+        if self.instruction.is_some() {
+            len += 1;
+        }
+        let mut map = serializer.serialize_map(Some(len))?;
+        map.serialize_entry("model", self.model)?;
+        map.serialize_entry("query", self.query)?;
+        map.serialize_entry("documents", self.documents)?;
+        match &self.top {
+            TopLimit::TopN { top_n } => map.serialize_entry("top_n", top_n)?,
+            TopLimit::TopK { top_k } => map.serialize_entry("top_k", top_k)?,
+        }
+        if let Some(v) = &self.return_documents {
+            map.serialize_entry("return_documents", v)?;
+        }
+        if let Some(instr) = &self.instruction {
+            map.serialize_entry(instr.field, instr.value)?;
+        }
+        map.end()
+    }
 }
 
 /// Per-provider field name for the top-results limit.
 ///
 /// Voyage AI's `/rerank` requires `top_k`. SiliconFlow / Jina / Cohere
 /// and other OpenAI-style rerank endpoints use `top_n`. The wire format is
-/// otherwise identical, so this is flattened into the request body.
-#[derive(Serialize)]
-#[serde(untagged)]
+/// otherwise identical.
+#[derive(Debug)]
 enum TopLimit {
     TopN { top_n: usize },
     TopK { top_k: usize },
@@ -716,6 +824,7 @@ struct RerankResponse {
     /// Voyage wraps results in `data` instead of `results`. Tolerate both.
     #[serde(alias = "data")]
     results: Vec<RerankResult>,
+    // Tolerate provider extras like id/model/usage and echoed documents.
 }
 
 /// Returns `true` if the configured base URL points at Voyage AI.
@@ -727,11 +836,62 @@ fn is_voyage_base_url(base_url: &str) -> bool {
     base_url.contains("api.voyageai.com")
 }
 
+fn resolve_protocol(retrieval: &RetrievalConfig, base_url: &str) -> RerankerProtocol {
+    if let Some(p) = retrieval.reranker_protocol {
+        p
+    } else if is_voyage_base_url(base_url) {
+        RerankerProtocol::Voyage
+    } else {
+        RerankerProtocol::Generic
+    }
+}
+
+impl ApiReranker {
+    fn effective_instruction(&self) -> Option<Instruction<'_>> {
+        let value = self.task_instruction.as_deref()?;
+        if value.trim().is_empty() {
+            return None;
+        }
+        if let Some(field) = self.task_field.as_deref() {
+            if field.trim().is_empty() {
+                return None;
+            }
+            return Some(Instruction { field, value });
+        }
+        // No explicit field: use protocol default if supported, otherwise omit.
+        let field = match self.protocol {
+            RerankerProtocol::Generic => RERANKER_INSTRUCTION_FIELD,
+            RerankerProtocol::Voyage => return None,
+        };
+        Some(Instruction { field, value })
+    }
+}
+
+/// Whether an error should be retried (transient) vs failed fast (permanent 4xx).
+fn is_retryable_error(err: &RerankerError) -> bool {
+    match err {
+        RerankerError::ConnectionError { .. } => true,
+        RerankerError::RateLimitError { .. } => true,
+        RerankerError::ApiError { status, .. } => {
+            // Retry 408 and 5xx; do not retry other 4xx (400,401,403,404,422 etc).
+            *status == 408 || (500..=599).contains(status)
+        }
+        RerankerError::AuthError { .. } => false,
+        RerankerError::ResponseError { .. } => false,
+        RerankerError::Cancelled => false,
+    }
+}
+
 #[derive(Deserialize)]
 struct RerankResult {
     index: usize,
-    #[serde(alias = "score")]
-    relevance_score: f64,
+    #[serde(default, alias = "score")]
+    relevance_score: Option<f64>,
+    // Echoed document field tolerated (string or object, per provider)
+    #[serde(default)]
+    #[allow(dead_code)]
+    document: Option<serde_json::Value>,
+    // Tolerate extra provider fields like id, etc.
 }
 
 // ── Test helpers ─────────────────────────────────────────────────────
@@ -801,6 +961,7 @@ mod cancellation_tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Notify;
 
@@ -821,6 +982,212 @@ mod cancellation_tests {
             .await;
 
         assert!(matches!(result, Err(RerankerError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn api_reranker_cancels_in_flight_request_promptly() {
+        // Server accepts but delays response body for 10s; client cancels after 100ms
+        // and must return Cancelled quickly without waiting for server.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    // Delay response well beyond cancellation window
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    let resp = r#"{"results":[{"index":0,"relevance_score":0.9}]}"#;
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                resp.len(),
+                                resp
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        let config =
+            RerankerConfig::new(format!("http://{addr}"), "m".to_string(), "k".to_string())
+                .with_timeout(Duration::from_secs(5))
+                .with_max_retries(0);
+        let reranker = ApiReranker::new_with_max_rerank_batch(config, 20).unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let start = Instant::now();
+        let task = tokio::spawn(async move {
+            reranker
+                .rerank_cancellable("query", &["document".to_string()], &cancel_clone)
+                .await
+        });
+        // Give request time to be in-flight
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("cancellation of in-flight must be prompt")
+            .unwrap();
+        assert!(
+            matches!(result, Err(RerankerError::Cancelled)),
+            "in-flight cancel must yield Cancelled, got {result:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "in-flight cancellation should not wait for server response"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_reranker_cancels_during_rate_limit_wait() {
+        // 429 with Retry-After 10s, cap 10s -> retry_delay 10s; cancel during wait
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let cnt = Arc::clone(&count);
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let c = Arc::clone(&cnt);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 10\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .await;
+                });
+            }
+        });
+        let config =
+            RerankerConfig::new(format!("http://{addr}"), "m".to_string(), "k".to_string())
+                .with_timeout(Duration::from_secs(5))
+                .with_max_retries(2)
+                .with_rate_limit_wait_cap(Duration::from_secs(10));
+        let reranker = ApiReranker::new_with_max_rerank_batch(config, 1).unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let start = Instant::now();
+        let task = tokio::spawn(async move {
+            reranker
+                .rerank_cancellable("query", &["document".to_string()], &cancel_clone)
+                .await
+        });
+        // Wait for first request to complete and enter backoff wait
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("cancel during rate-limit wait must be prompt")
+            .unwrap();
+        assert!(matches!(result, Err(RerankerError::Cancelled)));
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "cancel should interrupt rate-limit wait"
+        );
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "cancel during wait must prevent second request"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_reranker_cancels_between_batches_prevents_next_batch() {
+        // 3 docs, batch 1 => 3 batches. First succeeds, cancel before second.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let cnt = Arc::clone(&count);
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let c = Arc::clone(&cnt);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    // Read full request (may need multiple reads)
+                    let mut request = Vec::new();
+                    loop {
+                        let n = stream.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                        if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let end =
+                                request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                            let header = String::from_utf8_lossy(&request[..end]);
+                            if let Some(cl) = header
+                                .lines()
+                                .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                            {
+                                let len: usize =
+                                    cl.split(':').nth(1).unwrap().trim().parse().unwrap_or(0);
+                                if request.len() >= end + len {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    c.fetch_add(1, Ordering::SeqCst);
+                    // Slow second batch handling to expose window, but first is quick
+                    // For first request, respond immediately
+                    let resp = r#"{"results":[{"index":0,"relevance_score":0.9}]}"#;
+                    // Small delay to let cancel fire between batches
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                resp.len(),
+                                resp
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        let config =
+            RerankerConfig::new(format!("http://{addr}"), "m".to_string(), "k".to_string())
+                .with_timeout(Duration::from_secs(5))
+                .with_max_retries(0);
+        let reranker = ApiReranker::new_with_max_rerank_batch(config, 1).unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        // Spawn with 3 docs (batch 1 -> 3 requests). Cancel after first batch completes.
+        let task = tokio::spawn(async move {
+            let docs = vec!["d0".to_string(), "d1".to_string(), "d2".to_string()];
+            reranker
+                .rerank_cancellable("query", &docs, &cancel_clone)
+                .await
+        });
+        // Wait for first batch to be counted
+        for _ in 0..20 {
+            if count.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Cancel between batches
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("inter-batch cancel must be prompt")
+            .unwrap();
+        assert!(matches!(result, Err(RerankerError::Cancelled)));
+        // Must not have issued all 3 batches
+        let final_count = count.load(Ordering::SeqCst);
+        assert!(
+            final_count < 3,
+            "cancel between batches must prevent remaining batches, got {final_count}"
+        );
     }
 
     #[tokio::test]
@@ -885,6 +1252,7 @@ mod cancellation_tests {
 #[cfg(test)]
 mod rate_limit_tests {
     use super::*;
+    use crate::config::RetrievalConfig;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
@@ -949,16 +1317,254 @@ mod rate_limit_tests {
     #[tokio::test]
     async fn waits_out_rate_limit_window_when_cap_configured() {
         let (url, request_count) = spawn_rate_limit_server().await;
-        let config = RerankerConfig::new(url, "model".to_string(), "key".to_string())
-            .with_timeout(Duration::from_secs(5))
-            .with_max_retries(2)
-            .with_rate_limit_wait_cap(Duration::from_secs(10));
-        let reranker = ApiReranker::new_with_max_rerank_batch(config, 20).unwrap();
+        let retrieval = RetrievalConfig {
+            reranker_timeout_secs: 5,
+            reranker_max_retries: 2,
+            reranker_rate_limit_wait_secs: Some(10),
+            max_rerank_batch: 20,
+            ..Default::default()
+        };
+        let cfg = RerankerConfig::new(url, "model".to_string(), "key".to_string());
+        let reranker = ApiReranker::from_configs(cfg, &retrieval).unwrap();
 
         let scores = reranker.rerank("query", &["document".to_string()]).await;
 
         assert!(scores.is_ok(), "429 should be retried after the wait hint");
         assert_eq!(request_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn retry_after_wait_is_clamped_by_cap() {
+        // Server returns 429 with Retry-After: 4, cap 2 -> should wait ~2 not 4
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let cnt = Arc::clone(&count);
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let c = Arc::clone(&cnt);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 4\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            )
+                            .await;
+                    } else {
+                        let resp = r#"{"results":[{"index":0,"relevance_score":0.9}]}"#;
+                        let _ = stream
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    resp.len(),
+                                    resp
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+        let retrieval = RetrievalConfig {
+            reranker_timeout_secs: 5,
+            reranker_max_retries: 2,
+            reranker_rate_limit_wait_secs: Some(2),
+            max_rerank_batch: 20,
+            ..Default::default()
+        };
+        let cfg = RerankerConfig::new(format!("http://{addr}"), "m".to_string(), "k".to_string());
+        let reranker = ApiReranker::from_configs(cfg, &retrieval).unwrap();
+        let start = Instant::now();
+        let scores = reranker
+            .rerank("query", &["document".to_string()])
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(scores.len(), 1);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(
+            elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(4),
+            "Retry-After 4 with cap 2 should wait ~2s, got {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn openrouter_body_reset_wait_is_honored_and_clamped_by_cap_end_to_end() {
+        // Exact bca26e9 body shape: {"error":{"message":"...","code":429,"metadata":{"headers":{"X-RateLimit-Reset":"<unix-ms>"}}}}
+        // Server returns 429 with body containing future reset ~3s from now, cap 2 -> should wait ~2
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let cnt = Arc::clone(&count);
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let c = Arc::clone(&cnt);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let mut request = Vec::new();
+                    loop {
+                        let n = stream.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                        if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let end =
+                                request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                            let header = String::from_utf8_lossy(&request[..end]);
+                            if let Some(cl) = header
+                                .lines()
+                                .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                            {
+                                let len: usize =
+                                    cl.split(':').nth(1).unwrap().trim().parse().unwrap_or(0);
+                                if request.len() >= end + len {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as u64;
+                        // Future reset ~ 4s from now
+                        let reset_ms = now_ms + 4000;
+                        let body = format!(
+                            r#"{{"error":{{"message":"Rate limit exceeded","code":429,"metadata":{{"headers":{{"X-RateLimit-Limit":"20","X-RateLimit-Remaining":"0","X-RateLimit-Reset":"{reset_ms}"}}}}}}}}"#
+                        );
+                        let header = format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(body.as_bytes()).await;
+                    } else {
+                        let resp = r#"{"results":[{"index":0,"relevance_score":0.9}]}"#;
+                        let _ = stream
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    resp.len(),
+                                    resp
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+        let retrieval = RetrievalConfig {
+            reranker_timeout_secs: 10,
+            reranker_max_retries: 2,
+            reranker_rate_limit_wait_secs: Some(2),
+            max_rerank_batch: 20,
+            ..Default::default()
+        };
+        let cfg = RerankerConfig::new(format!("http://{addr}"), "m".to_string(), "k".to_string());
+        let reranker = ApiReranker::from_configs(cfg, &retrieval).unwrap();
+        let start = Instant::now();
+        let scores = reranker
+            .rerank("query", &["document".to_string()])
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(scores.len(), 1);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(
+            elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(4),
+            "OpenRouter reset ~4s with cap 2 should clamp to ~2s, got {elapsed:?}"
+        );
+        // Verify body shape parsing: reset hint must be string unix-ms at correct pointer
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let future_reset = now_ms + 5000;
+        let body = format!(
+            r#"{{"error":{{"message":"Rate limit exceeded","code":429,"metadata":{{"headers":{{"X-RateLimit-Reset":"{future_reset}"}}}}}}}}"#
+        );
+        let parsed = parse_rate_limit_reset(&body).unwrap();
+        assert!(parsed <= Duration::from_secs(6) && parsed >= Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn openrouter_reset_without_cap_degrades_quickly_end_to_end() {
+        // Without cap, a long OpenRouter reset (30s) must not be waited out; should degrade quickly via generic backoff
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let mut request = Vec::new();
+                    loop {
+                        let n = stream.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                        if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let end =
+                                request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                            let header = String::from_utf8_lossy(&request[..end]);
+                            if let Some(cl) = header
+                                .lines()
+                                .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                            {
+                                let len: usize =
+                                    cl.split(':').nth(1).unwrap().trim().parse().unwrap_or(0);
+                                if request.len() >= end + len {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64;
+                    let reset_ms = now_ms + 30_000;
+                    let body = format!(
+                        r#"{{"error":{{"message":"Rate limit exceeded","code":429,"metadata":{{"headers":{{"X-RateLimit-Reset":"{reset_ms}"}}}}}}}}"#
+                    );
+                    let header = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+        let config =
+            RerankerConfig::new(format!("http://{addr}"), "m".to_string(), "k".to_string())
+                .with_timeout(Duration::from_secs(5))
+                .with_max_retries(1);
+        // No cap configured (default None)
+        let reranker = ApiReranker::new_with_max_rerank_batch(config, 20).unwrap();
+        let start = Instant::now();
+        let result = reranker.rerank("query", &["document".to_string()]).await;
+        let elapsed = start.elapsed();
+        assert!(matches!(result, Err(RerankerError::RateLimitError { .. })));
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "without cap, long OpenRouter reset must degrade quickly, elapsed {elapsed:?}"
+        );
     }
 
     #[tokio::test]
@@ -1010,6 +1616,7 @@ mod shortfall_tests {
             score: 1.0,
             symbol_name: None,
             symbol_type: None,
+            part_index: None,
         }
     }
 

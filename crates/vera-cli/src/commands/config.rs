@@ -104,6 +104,10 @@ fn print_human_config(config: &vera_core::config::VeraConfig) {
         "    max_chunk_bytes           {}",
         config.indexing.max_chunk_bytes
     );
+    println!(
+        "    chunk_max_chars           {}",
+        config.indexing.chunk_max_chars
+    );
     println!();
     println!("  Retrieval:");
     println!(
@@ -126,6 +130,50 @@ fn print_human_config(config: &vera_core::config::VeraConfig) {
     println!(
         "    max_rerank_batch          {}",
         config.retrieval.max_rerank_batch
+    );
+    println!(
+        "    reranker_protocol         {:?}",
+        config.retrieval.reranker_protocol
+    );
+    println!(
+        "    reranker_endpoint_path    {:?}",
+        config.retrieval.reranker_endpoint_path
+    );
+    println!(
+        "    reranker_task_instruction {:?}",
+        config.retrieval.reranker_task_instruction
+    );
+    println!(
+        "    reranker_task_field       {:?}",
+        config.retrieval.reranker_task_field
+    );
+    println!(
+        "    reranker_max_doc_chars    {}",
+        config.retrieval.reranker_max_doc_chars
+    );
+    println!(
+        "    reranker_timeout_secs     {}",
+        config.retrieval.reranker_timeout_secs
+    );
+    println!(
+        "    reranker_max_retries      {}",
+        config.retrieval.reranker_max_retries
+    );
+    println!(
+        "    reranker_rate_limit_wait_secs {:?}",
+        config.retrieval.reranker_rate_limit_wait_secs
+    );
+    println!(
+        "    reranker_return_documents {:?}",
+        config.retrieval.reranker_return_documents
+    );
+    println!(
+        "    ranking_multiplicative_path_penalty {}",
+        config.retrieval.ranking_multiplicative_path_penalty
+    );
+    println!(
+        "    ranking_candidate_pool_multiplier {}",
+        config.retrieval.ranking_candidate_pool_multiplier
     );
     println!();
     println!("  Embedding:");
@@ -192,6 +240,9 @@ pub fn get_config_value(
         "indexing.max_chunk_bytes" => Some(serde_json::Value::Number(
             config.indexing.max_chunk_bytes.into(),
         )),
+        "indexing.chunk_max_chars" | "indexing.max_chunk_chars" => Some(serde_json::Value::Number(
+            config.indexing.chunk_max_chars.into(),
+        )),
         "retrieval.default_limit" => Some(serde_json::Value::Number(
             config.retrieval.default_limit.into(),
         )),
@@ -207,6 +258,57 @@ pub fn get_config_value(
         )),
         "retrieval.max_rerank_batch" => Some(serde_json::Value::Number(
             config.retrieval.max_rerank_batch.into(),
+        )),
+        "retrieval.reranker_protocol" | "retrieval.rerank_protocol" => {
+            serde_json::to_value(config.retrieval.reranker_protocol).ok()
+        }
+        "retrieval.reranker_endpoint_path"
+        | "retrieval.rerank_endpoint_path"
+        | "retrieval.endpoint_path" => {
+            serde_json::to_value(&config.retrieval.reranker_endpoint_path).ok()
+        }
+        "retrieval.reranker_task_instruction"
+        | "retrieval.rerank_task_instruction"
+        | "retrieval.task_instruction" => {
+            serde_json::to_value(&config.retrieval.reranker_task_instruction).ok()
+        }
+        "retrieval.reranker_task_field"
+        | "retrieval.rerank_task_field"
+        | "retrieval.task_field" => {
+            serde_json::to_value(&config.retrieval.reranker_task_field).ok()
+        }
+        "retrieval.reranker_max_doc_chars"
+        | "retrieval.rerank_max_doc_chars"
+        | "retrieval.max_rerank_doc_chars" => Some(serde_json::Value::Number(
+            config.retrieval.reranker_max_doc_chars.into(),
+        )),
+        "retrieval.reranker_timeout_secs"
+        | "retrieval.rerank_timeout_secs"
+        | "retrieval.timeout_secs" => Some(serde_json::Value::Number(
+            config.retrieval.reranker_timeout_secs.into(),
+        )),
+        "retrieval.reranker_max_retries" | "retrieval.rerank_max_retries" => Some(
+            serde_json::Value::Number(config.retrieval.reranker_max_retries.into()),
+        ),
+        "retrieval.reranker_rate_limit_wait_secs"
+        | "retrieval.rerank_rate_limit_wait_secs"
+        | "retrieval.rate_limit_wait_secs" => {
+            serde_json::to_value(config.retrieval.reranker_rate_limit_wait_secs).ok()
+        }
+        "retrieval.reranker_return_documents"
+        | "retrieval.rerank_return_documents"
+        | "retrieval.return_documents" => {
+            serde_json::to_value(config.retrieval.reranker_return_documents).ok()
+        }
+        "retrieval.ranking_multiplicative_path_penalty"
+        | "retrieval.ranking_path_penalty"
+        | "retrieval.ranking_multiplicative_penalty" => Some(serde_json::Value::Bool(
+            config.retrieval.ranking_multiplicative_path_penalty,
+        )),
+        "retrieval.ranking_candidate_pool_multiplier"
+        | "retrieval.ranking_pool_multiplier"
+        | "retrieval.ranking_candidate_pool_size_multiplier" => Some(serde_json::Value::Bool(
+            config.retrieval.ranking_candidate_pool_multiplier,
         )),
         "embedding.batch_size" => Some(serde_json::Value::Number(
             config.embedding.batch_size.into(),
@@ -262,6 +364,11 @@ fn set_config_value(
         "indexing.max_chunk_bytes" => {
             config.indexing.max_chunk_bytes = parse_value(key, value)?;
         }
+        "indexing.chunk_max_chars"
+        | "indexing.max_chunk_chars"
+        | "indexing.max_chunk_characters" => {
+            config.indexing.chunk_max_chars = parse_value(key, value)?;
+        }
         "retrieval.default_limit" => {
             config.retrieval.default_limit = parse_positive(key, value)?;
         }
@@ -279,6 +386,77 @@ fn set_config_value(
         }
         "retrieval.max_rerank_batch" => {
             config.retrieval.max_rerank_batch = parse_value(key, value)?;
+        }
+        "retrieval.reranker_protocol" | "retrieval.rerank_protocol" => {
+            config.retrieval.reranker_protocol = parse_optional_protocol(key, value)?;
+        }
+        "retrieval.reranker_endpoint_path"
+        | "retrieval.rerank_endpoint_path"
+        | "retrieval.endpoint_path" => {
+            config.retrieval.reranker_endpoint_path = parse_optional_string(key, value)?;
+            if let Some(path) = &config.retrieval.reranker_endpoint_path
+                && !path.starts_with('/')
+            {
+                bail!("{key} must start with '/' when set");
+            }
+        }
+        "retrieval.reranker_task_instruction"
+        | "retrieval.rerank_task_instruction"
+        | "retrieval.task_instruction" => {
+            config.retrieval.reranker_task_instruction = parse_optional_string(key, value)?;
+        }
+        "retrieval.reranker_task_field"
+        | "retrieval.rerank_task_field"
+        | "retrieval.task_field" => {
+            config.retrieval.reranker_task_field = parse_optional_string(key, value)?;
+            if let Some(field) = &config.retrieval.reranker_task_field {
+                const RESERVED: &[&str] = &[
+                    "model",
+                    "query",
+                    "documents",
+                    "top_n",
+                    "top_k",
+                    "return_documents",
+                ];
+                if RESERVED.contains(&field.as_str()) {
+                    bail!(
+                        "{key} must not be a reserved reranker field (model/query/documents/top_n/top_k/return_documents)"
+                    );
+                }
+            }
+        }
+        "retrieval.reranker_max_doc_chars"
+        | "retrieval.rerank_max_doc_chars"
+        | "retrieval.max_rerank_doc_chars" => {
+            config.retrieval.reranker_max_doc_chars = parse_value(key, value)?;
+        }
+        "retrieval.reranker_timeout_secs"
+        | "retrieval.rerank_timeout_secs"
+        | "retrieval.timeout_secs" => {
+            config.retrieval.reranker_timeout_secs = parse_positive(key, value)?;
+        }
+        "retrieval.reranker_max_retries" | "retrieval.rerank_max_retries" => {
+            config.retrieval.reranker_max_retries = parse_value(key, value)?;
+        }
+        "retrieval.reranker_rate_limit_wait_secs"
+        | "retrieval.rerank_rate_limit_wait_secs"
+        | "retrieval.rate_limit_wait_secs" => {
+            config.retrieval.reranker_rate_limit_wait_secs = parse_optional_u64(key, value)?;
+        }
+        "retrieval.reranker_return_documents"
+        | "retrieval.rerank_return_documents"
+        | "retrieval.return_documents" => {
+            config.retrieval.reranker_return_documents = parse_optional_bool(key, value)?;
+        }
+        "retrieval.ranking_multiplicative_path_penalty"
+        | "retrieval.ranking_path_penalty"
+        | "retrieval.ranking_multiplicative_penalty" => {
+            config.retrieval.ranking_multiplicative_path_penalty = parse_value(key, value)?;
+        }
+        "retrieval.ranking_candidate_pool_multiplier"
+        | "retrieval.ranking_pool_multiplier"
+        | "retrieval.ranking_candidate_pool_size_multiplier" => {
+            config.retrieval.ranking_candidate_pool_multiplier = parse_value(key, value)?;
         }
         "embedding.batch_size" => {
             config.embedding.batch_size = parse_positive(key, value)?;
@@ -370,6 +548,42 @@ fn parse_optional_string(key: &str, value: &str) -> anyhow::Result<Option<String
     Ok(Some(value.to_string()))
 }
 
+fn parse_optional_protocol(
+    key: &str,
+    value: &str,
+) -> anyhow::Result<Option<vera_core::config::RerankerProtocol>> {
+    if value == "null" {
+        return Ok(None);
+    }
+    let trimmed = value.trim_matches('"');
+    trimmed
+        .parse::<vera_core::config::RerankerProtocol>()
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("failed to parse {key}: {e}"))
+}
+
+fn parse_optional_bool(key: &str, value: &str) -> anyhow::Result<Option<bool>> {
+    if value == "null" {
+        return Ok(None);
+    }
+    value
+        .parse::<bool>()
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("failed to parse {key}: {e}"))
+}
+
+fn parse_optional_u64(key: &str, value: &str) -> anyhow::Result<Option<u64>> {
+    if value == "null" {
+        return Ok(None);
+    }
+    let parsed: u64 = parse_value(key, value)?;
+    if parsed == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(parsed))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,6 +637,225 @@ mod tests {
         assert_eq!(
             get_config_value(&config, "embedding.document_prefix"),
             Some(serde_json::json!("Passage:"))
+        );
+    }
+
+    #[test]
+    fn config_set_and_get_reranker_protocol_round_trips() {
+        let mut config = vera_core::config::VeraConfig::default();
+        set_config_value(&mut config, "retrieval.reranker_protocol", "generic").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_protocol"),
+            Some(serde_json::json!("generic"))
+        );
+        set_config_value(&mut config, "retrieval.reranker_protocol", "voyage").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_protocol"),
+            Some(serde_json::json!("voyage"))
+        );
+        set_config_value(&mut config, "retrieval.reranker_protocol", "null").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_protocol"),
+            Some(serde_json::Value::Null)
+        );
+        // alias
+        set_config_value(&mut config, "retrieval.rerank_protocol", "generic").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.rerank_protocol"),
+            Some(serde_json::json!("generic"))
+        );
+    }
+
+    #[test]
+    fn config_set_and_get_reranker_endpoint_path_round_trips() {
+        let mut config = vera_core::config::VeraConfig::default();
+        set_config_value(
+            &mut config,
+            "retrieval.reranker_endpoint_path",
+            "/v1/reranking",
+        )
+        .unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_endpoint_path"),
+            Some(serde_json::json!("/v1/reranking"))
+        );
+        set_config_value(&mut config, "retrieval.reranker_endpoint_path", "null").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_endpoint_path"),
+            Some(serde_json::Value::Null)
+        );
+        // alias
+        set_config_value(&mut config, "retrieval.rerank_endpoint_path", "/v1/rerank").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.rerank_endpoint_path"),
+            Some(serde_json::json!("/v1/rerank"))
+        );
+    }
+
+    #[test]
+    fn config_set_and_get_reranker_task_instruction_round_trips() {
+        let mut config = vera_core::config::VeraConfig::default();
+        set_config_value(
+            &mut config,
+            "retrieval.reranker_task_instruction",
+            "find relevant code",
+        )
+        .unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_task_instruction"),
+            Some(serde_json::json!("find relevant code"))
+        );
+        set_config_value(&mut config, "retrieval.reranker_task_instruction", "null").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_task_instruction"),
+            Some(serde_json::Value::Null)
+        );
+        // alias
+        set_config_value(
+            &mut config,
+            "retrieval.task_instruction",
+            "alias instruction",
+        )
+        .unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.task_instruction"),
+            Some(serde_json::json!("alias instruction"))
+        );
+    }
+
+    #[test]
+    fn config_set_and_get_reranker_task_field_round_trips() {
+        let mut config = vera_core::config::VeraConfig::default();
+        set_config_value(&mut config, "retrieval.reranker_task_field", "instruction").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_task_field"),
+            Some(serde_json::json!("instruction"))
+        );
+        set_config_value(&mut config, "retrieval.reranker_task_field", "null").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_task_field"),
+            Some(serde_json::Value::Null)
+        );
+        // alias
+        set_config_value(&mut config, "retrieval.rerank_task_field", "custom_field").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.rerank_task_field"),
+            Some(serde_json::json!("custom_field"))
+        );
+    }
+
+    #[test]
+    fn config_set_and_get_reranker_max_doc_chars_round_trips() {
+        let mut config = vera_core::config::VeraConfig::default();
+        set_config_value(&mut config, "retrieval.reranker_max_doc_chars", "1234").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_max_doc_chars"),
+            Some(serde_json::json!(1234))
+        );
+        set_config_value(&mut config, "retrieval.reranker_max_doc_chars", "0").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_max_doc_chars"),
+            Some(serde_json::json!(0))
+        );
+        // alias
+        set_config_value(&mut config, "retrieval.max_rerank_doc_chars", "5678").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.max_rerank_doc_chars"),
+            Some(serde_json::json!(5678))
+        );
+    }
+
+    #[test]
+    fn config_set_and_get_reranker_timeout_secs_round_trips() {
+        let mut config = vera_core::config::VeraConfig::default();
+        set_config_value(&mut config, "retrieval.reranker_timeout_secs", "42").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_timeout_secs"),
+            Some(serde_json::json!(42))
+        );
+        // alias
+        set_config_value(&mut config, "retrieval.rerank_timeout_secs", "99").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.rerank_timeout_secs"),
+            Some(serde_json::json!(99))
+        );
+    }
+
+    #[test]
+    fn config_set_and_get_reranker_max_retries_round_trips() {
+        let mut config = vera_core::config::VeraConfig::default();
+        set_config_value(&mut config, "retrieval.reranker_max_retries", "5").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_max_retries"),
+            Some(serde_json::json!(5))
+        );
+        set_config_value(&mut config, "retrieval.reranker_max_retries", "0").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_max_retries"),
+            Some(serde_json::json!(0))
+        );
+        // alias
+        set_config_value(&mut config, "retrieval.rerank_max_retries", "3").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.rerank_max_retries"),
+            Some(serde_json::json!(3))
+        );
+    }
+
+    #[test]
+    fn config_set_and_get_reranker_rate_limit_wait_secs_round_trips() {
+        let mut config = vera_core::config::VeraConfig::default();
+        set_config_value(&mut config, "retrieval.reranker_rate_limit_wait_secs", "15").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_rate_limit_wait_secs"),
+            Some(serde_json::json!(15))
+        );
+        set_config_value(
+            &mut config,
+            "retrieval.reranker_rate_limit_wait_secs",
+            "null",
+        )
+        .unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_rate_limit_wait_secs"),
+            Some(serde_json::Value::Null)
+        );
+        set_config_value(&mut config, "retrieval.reranker_rate_limit_wait_secs", "0").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_rate_limit_wait_secs"),
+            Some(serde_json::Value::Null)
+        );
+        // alias
+        set_config_value(&mut config, "retrieval.rerank_rate_limit_wait_secs", "20").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.rerank_rate_limit_wait_secs"),
+            Some(serde_json::json!(20))
+        );
+    }
+
+    #[test]
+    fn config_set_and_get_reranker_return_documents_round_trips() {
+        let mut config = vera_core::config::VeraConfig::default();
+        set_config_value(&mut config, "retrieval.reranker_return_documents", "true").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_return_documents"),
+            Some(serde_json::json!(true))
+        );
+        set_config_value(&mut config, "retrieval.reranker_return_documents", "false").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_return_documents"),
+            Some(serde_json::json!(false))
+        );
+        set_config_value(&mut config, "retrieval.reranker_return_documents", "null").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.reranker_return_documents"),
+            Some(serde_json::Value::Null)
+        );
+        // alias
+        set_config_value(&mut config, "retrieval.return_documents", "true").unwrap();
+        assert_eq!(
+            get_config_value(&config, "retrieval.return_documents"),
+            Some(serde_json::json!(true))
         );
     }
 }
