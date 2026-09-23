@@ -75,6 +75,13 @@ impl BinaryVersionStatus {
     }
 }
 
+/// Aristoddle fork builds carry a `-aristoddle` pre-release tag. Upstream's
+/// release feed is a different lineage: comparing against it is a category
+/// error, and `vera upgrade --apply` would replace the fork with upstream.
+pub fn is_fork_build(version: &str) -> bool {
+    version.contains("-aristoddle")
+}
+
 pub fn current_version() -> &'static str {
     CURRENT_VERSION
 }
@@ -255,7 +262,7 @@ fn check_binary_staleness() {
     // so the nudge would fire forever. Worse, the recommended `vera upgrade`
     // would replace this fork build with upstream's npm package. Fork builds
     // opt out of the binary staleness nudge entirely.
-    if CURRENT_VERSION.contains("-aristoddle") {
+    if is_fork_build(CURRENT_VERSION) {
         return;
     }
     let status = binary_version_status(false);

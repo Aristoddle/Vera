@@ -32,8 +32,14 @@ pub fn run(json_output: bool, probe: bool) -> anyhow::Result<()> {
     let mut checks = Vec::new();
     let version = update_check::current_version().to_string();
 
-    let version_status = update_check::binary_version_status(true);
-    checks.push(version_check(&version_status));
+    if update_check::is_fork_build(&version) {
+        // Fork lineage (TP-2006): never query upstream's feed, never nudge
+        // `vera upgrade`; fork updates are source builds of Aristoddle/Vera.
+        checks.push(fork_version_check(&version));
+    } else {
+        let version_status = update_check::binary_version_status(true);
+        checks.push(version_check(&version_status));
+    }
 
     let config_path = state::config_path()?;
     // #211: an unreadable or unparsable `config.json` is exactly what doctor
@@ -766,6 +772,17 @@ fn wrap_onnx_session_probe(result: anyhow::Result<()>) -> anyhow::Result<()> {
     result.map_err(|err| anyhow::anyhow!(vera_core::local_models::wrap_ort_error(err)))
 }
 
+fn fork_version_check(version: &str) -> DoctorCheck {
+    DoctorCheck {
+        name: "version-check",
+        status: CheckStatus::Ok,
+        detail: format!(
+            "Aristoddle fork build v{version}; upstream releases are a different lineage \
+             (update by building Aristoddle/Vera from source, never `vera upgrade`)"
+        ),
+    }
+}
+
 fn version_check(status: &update_check::BinaryVersionStatus) -> DoctorCheck {
     let detail = match status.latest_version.as_deref() {
         Some(latest) if status.update_available() => match status.source {
@@ -820,6 +837,14 @@ mod tests {
             status,
             detail: String::new(),
         }
+    }
+
+    #[test]
+    fn fork_version_check_is_ok_and_never_recommends_vera_upgrade() {
+        let c = fork_version_check("0.12.16-aristoddle.3");
+        assert!(matches!(c.status, CheckStatus::Ok));
+        assert!(c.detail.contains("never `vera upgrade`"));
+        assert!(!c.detail.contains("update: `vera upgrade`"));
     }
 
     /// The four statuses a real run mixes, with two failures among them.

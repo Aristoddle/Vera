@@ -26,6 +26,14 @@ struct UpgradeReport {
     installed_version: Option<String>,
 }
 
+/// Refusal text for `vera upgrade --apply` on an Aristoddle fork build.
+fn fork_apply_refusal(version: &str) -> String {
+    format!(
+        "refusing `vera upgrade --apply`: v{version} is an Aristoddle fork build and upgrading \
+         would replace it with upstream's binary. Build Aristoddle/Vera from source instead."
+    )
+}
+
 pub fn run(apply: bool, json_output: bool) -> Result<()> {
     let status = update_check::binary_version_status(true);
     let mut report = UpgradeReport {
@@ -43,6 +51,10 @@ pub fn run(apply: bool, json_output: bool) -> Result<()> {
 
     if !apply {
         return print_report(&report, json_output);
+    }
+
+    if update_check::is_fork_build(&report.current_version) {
+        bail!(fork_apply_refusal(&report.current_version));
     }
 
     if !status.update_available() {
@@ -485,5 +497,25 @@ mod tests {
             verification_outcome("bun", None, Some("1.0.0"), Some("1.0.0")),
             VerificationOutcome::Unknown
         );
+    }
+}
+
+#[cfg(test)]
+mod fork_guard_tests {
+    use super::fork_apply_refusal;
+    use crate::update_check::is_fork_build;
+
+    #[test]
+    fn fork_versions_are_detected_and_upstream_versions_are_not() {
+        assert!(is_fork_build("0.12.16-aristoddle.3"));
+        assert!(!is_fork_build("1.4.1"));
+        assert!(!is_fork_build("1.4.1-rc.1"));
+    }
+
+    #[test]
+    fn refusal_names_the_fork_and_the_source_build_path() {
+        let msg = fork_apply_refusal("0.12.16-aristoddle.3");
+        assert!(msg.contains("Aristoddle fork build"));
+        assert!(msg.contains("from source"));
     }
 }
