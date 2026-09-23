@@ -24,12 +24,84 @@ use crate::retrieval::query_utils::result_key;
 use crate::retrieval::ranking::is_path_weighted_query;
 use crate::retrieval::reranker::{Reranker, rerank_results};
 use crate::retrieval::vector::{
-    VectorSearchError, search_vector_with_cached_stores_timed, search_vector_with_stores_timed,
+    VectorSearchError, search_vector_with_cached_stores_filtered_timed,
+    search_vector_with_cached_stores_timed, search_vector_with_stores_timed,
 };
 use crate::storage::bm25::Bm25Index;
+use crate::storage::eligibility::{EligibilityMap, is_map_evaluable, resolve_query_eligibility};
 use crate::storage::metadata::MetadataStore;
-use crate::storage::vector::VectorStore;
+use crate::storage::vector::{MAX_KNN_K, VectorStore};
 use crate::types::{SearchFilters, SearchResult};
+
+fn emit_vec0_truncation_warning(
+    is_flat: bool,
+    index_count: usize,
+    clamped_requested: usize,
+    fetched: usize,
+    filters_empty: bool,
+    filter_has_matches: bool,
+) {
+    if !should_emit_vec0_truncation_warning(
+        is_flat,
+        index_count,
+        clamped_requested,
+        fetched,
+        filters_empty,
+        filter_has_matches,
+    ) {
+        return;
+    }
+    if filters_empty {
+        warn!(
+            backend = "vec0",
+            index_count = index_count,
+            requested = clamped_requested,
+            cap = MAX_KNN_K,
+            "vec0 vector search truncated at sqlite-vec KNN cap (4096); results may be incomplete. Use the default flat vector scan (unset VERA_VECTOR_SCAN) for complete results"
+        );
+    } else {
+        warn!(
+            backend = "vec0",
+            index_count = index_count,
+            requested = clamped_requested,
+            cap = MAX_KNN_K,
+            "vec0 vector search truncated at sqlite-vec KNN cap (4096) with active filters; results may be incomplete. Use the default flat vector scan (unset VERA_VECTOR_SCAN) for complete results"
+        );
+    }
+}
+
+/// Whether a vec0 truncation warning should be emitted.
+///
+/// Pinned decision matrix (VAL-FILTER-008):
+/// - Only vec0 (flat never warns)
+/// - Only when index > cap and the request was actually clamped at the cap
+/// - For filtered queries, only when the filter matches at least one chunk index-wide
+///   (true negatives stay quiet, including scope/include_generated filtered negatives)
+/// - For unfiltered queries, the truncated case indicates plausible loss (deep limit)
+/// - Below-cap indexes never warn (pool clamped to index size first)
+pub(crate) fn should_emit_vec0_truncation_warning(
+    is_flat: bool,
+    index_count: usize,
+    clamped_requested: usize,
+    fetched: usize,
+    filters_empty: bool,
+    filter_has_matches: bool,
+) -> bool {
+    if is_flat {
+        return false;
+    }
+    if index_count <= MAX_KNN_K {
+        return false;
+    }
+    let truncated = clamped_requested > MAX_KNN_K && fetched == MAX_KNN_K;
+    if !truncated {
+        return false;
+    }
+    if filters_empty {
+        return true;
+    }
+    filter_has_matches
+}
 
 /// Open search stores reused for the active index directory.
 pub(crate) struct SearchStores {
@@ -40,11 +112,27 @@ pub(crate) struct SearchStores {
     vector: Mutex<Option<CachedVectorStore>>,
     metadata_path: PathBuf,
     indexed_files: Mutex<Option<CachedIndexedFiles>>,
+    cached_index_meta: Mutex<Option<CachedIndexMeta>>,
+    open_stamp: MetadataDbStamp,
+    eligibility: Mutex<Option<CachedEligibility>>,
+}
+
+struct CachedEligibility {
+    map: Arc<EligibilityMap>,
+    metadata_stamp: MetadataDbStamp,
+    vector_stamp: VectorStoreStamp,
 }
 
 struct CachedIndexedFiles {
     stamp: MetadataDbStamp,
     files: Arc<Vec<String>>,
+}
+
+struct CachedIndexMeta {
+    stamp: MetadataDbStamp,
+    model_name: Option<String>,
+    embedding_dim: Option<String>,
+    document_prefix: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -126,6 +214,7 @@ impl SearchStores {
             .context("failed to open metadata store for search")?;
         let vector_metadata = MetadataStore::open(&metadata_path)
             .context("failed to open vector metadata store for search")?;
+        let open_stamp = metadata_db_stamp(&metadata_path);
         Ok(Self {
             bm25,
             bm25_metadata: Mutex::new(bm25_metadata),
@@ -134,6 +223,9 @@ impl SearchStores {
             vector: Mutex::new(None),
             metadata_path,
             indexed_files: Mutex::new(None),
+            cached_index_meta: Mutex::new(None),
+            open_stamp,
+            eligibility: Mutex::new(None),
         })
     }
 
@@ -176,6 +268,109 @@ impl SearchStores {
         Ok(files)
     }
 
+    /// Index metadata (model_name, embedding_dim, document_prefix) cached
+    /// against the metadata database stamp.
+    ///
+    /// Profiling (`docs/adr/009-filter-scan-profiling.md`): `SearchContext::search` performs
+    /// three `get_index_meta` SQLite reads per query (~0.45 ms per query,
+    /// 4-5% of warm p50). This cache serves warm queries from memory and
+    /// refreshes only when `metadata.db` or its WAL changes, checked via the
+    /// same `MetadataDbStamp` used for `indexed_files` to guarantee staleness
+    /// safety.
+    ///
+    /// Stamp is read before checking the cache so a concurrent commit
+    /// invalidates the entry rather than certifying stale metadata. On miss a
+    /// fresh `MetadataStore` connection is used to avoid coupling to the
+    /// `bm25_metadata` lock.
+    pub(crate) fn cached_index_meta(
+        &self,
+    ) -> Result<(Option<String>, Option<String>, Option<String>)> {
+        let stamp = metadata_db_stamp(&self.metadata_path);
+        {
+            let cached = self
+                .cached_index_meta
+                .lock()
+                .map_err(|_| anyhow::anyhow!("index meta cache lock poisoned"))?;
+            if let Some(cached) = cached.as_ref()
+                && cached.stamp == stamp
+            {
+                return Ok((
+                    cached.model_name.clone(),
+                    cached.embedding_dim.clone(),
+                    cached.document_prefix.clone(),
+                ));
+            }
+        }
+        let store = MetadataStore::open(&self.metadata_path)
+            .context("failed to open metadata store for index meta")?;
+        let model_name = store.get_index_meta("model_name")?;
+        let embedding_dim = store.get_index_meta("embedding_dim")?;
+        let document_prefix = store.get_index_meta("document_prefix")?;
+        let mut cached = self
+            .cached_index_meta
+            .lock()
+            .map_err(|_| anyhow::anyhow!("index meta cache lock poisoned"))?;
+        *cached = Some(CachedIndexMeta {
+            stamp,
+            model_name: model_name.clone(),
+            embedding_dim: embedding_dim.clone(),
+            document_prefix: document_prefix.clone(),
+        });
+        Ok((model_name, embedding_dim, document_prefix))
+    }
+
+    pub(crate) fn is_open_stamp_current(&self) -> bool {
+        metadata_db_stamp(&self.metadata_path) == self.open_stamp
+    }
+
+    /// Lazily build and cache the eligibility map per store+generation.
+    /// Returns the cached map if stamps match, otherwise rebuilds.
+    /// Never panics; any build failure is propagated as an error for fallback.
+    pub(crate) fn eligibility_map(&self) -> Result<Arc<EligibilityMap>> {
+        let meta_stamp = metadata_db_stamp(&self.metadata_path);
+        let vec_stamp = vector_store_stamp(&self.vector_path);
+        {
+            let guard = self
+                .eligibility
+                .lock()
+                .map_err(|_| anyhow::anyhow!("eligibility cache lock poisoned"))?;
+            if let Some(cached) = guard.as_ref()
+                && cached.metadata_stamp == meta_stamp
+                && cached.vector_stamp == vec_stamp
+            {
+                return Ok(Arc::clone(&cached.map));
+            }
+        }
+        let map = EligibilityMap::build(&self.metadata_path, &self.vector_path)
+            .context("failed to build eligibility map")?;
+        let arc = Arc::new(map);
+        let mut guard = self
+            .eligibility
+            .lock()
+            .map_err(|_| anyhow::anyhow!("eligibility cache lock poisoned"))?;
+        *guard = Some(CachedEligibility {
+            map: Arc::clone(&arc),
+            metadata_stamp: meta_stamp,
+            vector_stamp: vec_stamp,
+        });
+        Ok(arc)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn eligibility_cached(&self) -> bool {
+        self.eligibility
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn invalidate_eligibility_for_test(&self) {
+        let _ = self.eligibility.lock().map(|mut g| *g = None);
+    }
+
     pub(crate) fn vector_store(&self, dim: usize) -> Result<Arc<Mutex<VectorStore>>> {
         let mut cached = self
             .vector
@@ -211,6 +406,10 @@ pub enum HybridSearchError {
         bm25_error: String,
         vector_error: String,
     },
+
+    /// The rerank was cancelled via the cancellation token.
+    #[error("rerank cancelled")]
+    Cancelled,
 
     /// Storage or pipeline error.
     #[error("{0}")]
@@ -269,6 +468,9 @@ pub async fn search_hybrid(
     stored_dim: usize,
     vector_candidates: usize,
 ) -> Result<(Vec<SearchResult>, HybridTimings), HybridSearchError> {
+    let filter_during_scan_enabled = crate::config::VeraConfig::default()
+        .retrieval
+        .vector_filter_during_scan_enabled();
     search_hybrid_inner(
         index_dir,
         provider,
@@ -279,6 +481,7 @@ pub async fn search_hybrid(
         rrf_k,
         stored_dim,
         vector_candidates,
+        filter_during_scan_enabled,
         None,
     )
     .await
@@ -286,6 +489,7 @@ pub async fn search_hybrid(
 
 /// Perform hybrid search using stores retained by a reusable search context.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(crate) async fn search_hybrid_with_stores(
     index_dir: &Path,
     provider: &impl EmbeddingProvider,
@@ -298,6 +502,9 @@ pub(crate) async fn search_hybrid_with_stores(
     vector_candidates: usize,
     stores: Arc<SearchStores>,
 ) -> Result<(Vec<SearchResult>, HybridTimings), HybridSearchError> {
+    let filter_during_scan_enabled = crate::config::VeraConfig::default()
+        .retrieval
+        .vector_filter_during_scan_enabled();
     search_hybrid_inner(
         index_dir,
         provider,
@@ -308,6 +515,39 @@ pub(crate) async fn search_hybrid_with_stores(
         rrf_k,
         stored_dim,
         vector_candidates,
+        filter_during_scan_enabled,
+        Some(stores),
+    )
+    .await
+}
+
+/// Perform hybrid search using stores + explicit filter-during-scan flag.
+/// SearchContext uses this to respect file-config + env precedence.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn search_hybrid_with_stores_and_flag(
+    index_dir: &Path,
+    provider: &impl EmbeddingProvider,
+    bm25_query: &str,
+    vector_query: &str,
+    filters: &SearchFilters,
+    limit: usize,
+    rrf_k: f64,
+    stored_dim: usize,
+    vector_candidates: usize,
+    stores: Arc<SearchStores>,
+    filter_during_scan_enabled: bool,
+) -> Result<(Vec<SearchResult>, HybridTimings), HybridSearchError> {
+    search_hybrid_inner(
+        index_dir,
+        provider,
+        bm25_query,
+        vector_query,
+        filters,
+        limit,
+        rrf_k,
+        stored_dim,
+        vector_candidates,
+        filter_during_scan_enabled,
         Some(stores),
     )
     .await
@@ -324,6 +564,7 @@ async fn search_hybrid_inner(
     rrf_k: f64,
     stored_dim: usize,
     vector_candidates: usize,
+    filter_during_scan_enabled: bool,
     stores: Option<Arc<SearchStores>>,
 ) -> Result<(Vec<SearchResult>, HybridTimings), HybridSearchError> {
     let query_type = classify_query(bm25_query);
@@ -373,18 +614,148 @@ async fn search_hybrid_inner(
     });
 
     // Run vector search concurrently on the async runtime.
-    // Filters are applied after the kNN fetch, so a selective filter can
-    // discard every hit in the default window. Over-fetch when filters are
-    // active so filtered chunks beyond the window can still reach fusion.
-    let vector_fetch = if filters.is_empty() {
-        vector_candidates
-    } else {
-        vector_candidates.saturating_mul(4).max(200)
-    };
+    // Flat vs vec0 handling: flat honors the requested depth up to the real index size,
+    // vec0 is bounded by MAX_KNN_K. For filtered queries on the flat path we fetch the
+    // entire index so a low-ranking island is reachable independent of rank position.
+    // The pool sizing never requests more candidates than the index holds, keeping
+    // below-cap indexes quiet and preventing spurious truncation warnings.
+    // Regression bisect (issue #197 correction comment 5485896644): re-measured
+    // 072c725 mean p50 7.879 ms / p95 60.880 ms (same-host, 3 runs) vs fc20352
+    // 11.694 / 124.825 (+48%/+105%, nDCG parity). LRU thrashing hypothesis
+    // rejected by deterministic task-order simulation (1251 tasks, 63 repos,
+    // 62 switches, hit rate 95% at capacities 4/63 — grouped order, not
+    // round-robin). Dominant warm regression is per-query vector-store
+    // reopen: this function previously opened the vector store twice per
+    // query (once for is_flat/index_count sizing, once for the search), each
+    // doing a manifest JSON read + stamp check. Deduplicate to a single
+    // open per query to save the ~0.02–0.05 ms manifest stall and halve lock
+    // contention on large indexes.
     let vector_start = Instant::now();
-    let vector_outcome = match stores {
-        Some(stores) => match stores.vector_store(stored_dim) {
-            Ok(vector_store) => {
+
+    // Deduplicate vector-store open: single successful open supplies both
+    // backend detection (is_flat, index_count) and the later vector search.
+    // This halves manifest reads + Mutex contention per warm query while
+    // preserving stamp-guarded staleness (the single open already checked).
+    // Retain the original error as context so failures remain debuggable
+    // (fallback to BM25 is unchanged; the error is surfaced via the warn! log
+    // and the BothFailed variant).
+    let mut vector_store_error: Option<anyhow::Error> = None;
+    let vector_store_cached: Option<Arc<Mutex<VectorStore>>> = match &stores {
+        Some(s) => match s.vector_store(stored_dim) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                vector_store_error = Some(e);
+                None
+            }
+        },
+        None => None,
+    };
+    let vector_store_direct: Option<VectorStore> = if stores.is_none() {
+        match VectorStore::open(&index_dir.join("vectors.db"), stored_dim) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                vector_store_error = Some(e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (is_flat, index_count) = match (&vector_store_cached, &vector_store_direct) {
+        (Some(vs), _) => {
+            let guard = vs.lock().ok();
+            guard
+                .map(|g| (g.is_flat(), g.count().unwrap_or(0) as usize))
+                .unwrap_or((true, usize::MAX))
+        }
+        (None, Some(vs)) => (vs.is_flat(), vs.count().unwrap_or(0) as usize),
+        _ => (true, usize::MAX),
+    };
+
+    // Filter-during-scan fast path (default ON since PR #268, overridable via config+env).
+    // When eligible, this builds (or reuses) the per-store EligibilityMap,
+    // resolves the query's path/language eligibility via the DISTINCT table,
+    // and scans only eligible rows, hydrating only top-K.
+    // Any doubt (stale map, resolution error, generation mismatch, vec0)
+    // falls back to the legacy whole-index fetch below.
+    let mut optimized_outcome: Option<Result<(Vec<SearchResult>, Duration), VectorSearchError>> =
+        None;
+    #[allow(clippy::collapsible_if)]
+    if filter_during_scan_enabled && !filters.is_empty() && is_flat && is_map_evaluable(filters) {
+        if let Some(stores_arc) = &stores {
+            // Eligibility map is per-store+generation, lazily built on first
+            // supported filtered query and invalidated via MetadataDbStamp and
+            // VectorStoreStamp (generation/manifest).
+            match stores_arc.eligibility_map() {
+                Ok(map) => {
+                    match resolve_query_eligibility(&map, filters) {
+                        Ok(query_elig) if query_elig.is_empty() => {
+                            // Honest empty: nothing can match, no scan, no warning.
+                            optimized_outcome = Some(Ok((Vec::new(), Duration::ZERO)));
+                        }
+                        Ok(query_elig) => {
+                            // Limit for filtered scan: same candidate pool that an
+                            // unfiltered query would have used, clamped to the index.
+                            // This keeps hydration to 1-2 batches (filtered top-K)
+                            // instead of 567 batches for a 509k index.
+                            let filtered_limit = vector_candidates.min(index_count);
+                            if let Some(cached_vs) = &vector_store_cached {
+                                let filtered_res = search_vector_with_cached_stores_filtered_timed(
+                                    cached_vs.as_ref(),
+                                    &stores_arc.vector_metadata,
+                                    provider,
+                                    vector_query,
+                                    filtered_limit,
+                                    &map,
+                                    &query_elig,
+                                )
+                                .await;
+                                match filtered_res {
+                                Ok(ok) => optimized_outcome = Some(Ok(ok)),
+                                Err(crate::retrieval::vector::VectorSearchError::EligibilityDoubt(_)) => {
+                                    // Any eligibility doubt (stale/corrupted/inconsistent/IO) -> legacy whole-index fetch
+                                    optimized_outcome = None;
+                                }
+                                Err(e) => {
+                                    optimized_outcome = Some(Err(e));
+                                }
+                            }
+                            }
+                        }
+                        Err(_) => {
+                            // Resolution doubt -> fallback
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Missing/stale/inconsistent map -> fallback
+                }
+            }
+        }
+    }
+
+    let vector_outcome = if let Some(outcome) = optimized_outcome {
+        outcome
+    } else {
+        let vector_fetch = if filters.is_empty() {
+            // Unfiltered: use the query-type-aware candidate count, clamped to the index.
+            let base = vector_candidates.min(index_count);
+            if is_flat { base } else { base.min(MAX_KNN_K) }
+        } else if is_flat {
+            // Flat filtered: fetch the whole index so post-filtering can reach any chunk.
+            index_count
+        } else {
+            // vec0 filtered: fetch as many as the backend allows (cap) to maximize recall.
+            index_count.min(MAX_KNN_K)
+        };
+
+        // Use the shared candidate_pool helper so the diagnostic cap arithmetic cannot drift from the
+        // vector layer's actual fetching logic.
+        let (clamped_requested, fetched_for_diag) =
+            crate::retrieval::vector::candidate_pool(vector_fetch, index_count, is_flat);
+
+        match (stores, vector_store_cached, vector_store_direct) {
+            (Some(stores), Some(vector_store), _) => {
                 match search_vector_with_cached_stores_timed(
                     vector_store.as_ref(),
                     &stores.vector_metadata,
@@ -398,15 +769,35 @@ async fn search_hybrid_inner(
                         if !filters.is_empty() {
                             results.retain(|result| filters.matches(result));
                         }
+                        let has_matches = if filters.is_empty() {
+                            false
+                        } else {
+                            stores
+                                .vector_metadata
+                                .lock()
+                                .ok()
+                                .and_then(|m| m.has_filter_matches(filters).ok())
+                                .unwrap_or(false)
+                        };
+                        emit_vec0_truncation_warning(
+                            is_flat,
+                            index_count,
+                            clamped_requested,
+                            fetched_for_diag,
+                            filters.is_empty(),
+                            has_matches,
+                        );
                         Ok((results, embed_elapsed))
                     }
                     Err(err) => Err(err),
                 }
             }
-            Err(err) => Err(VectorSearchError::StorageError(err)),
-        },
-        None => match VectorStore::open(&index_dir.join("vectors.db"), stored_dim) {
-            Ok(vector_store) => {
+            (Some(_), None, _) => Err(VectorSearchError::StorageError(
+                vector_store_error
+                    .map(|e| e.context("failed to open vector store"))
+                    .unwrap_or_else(|| anyhow::anyhow!("failed to open vector store")),
+            )),
+            (None, _, Some(vector_store)) => {
                 let vector_metadata_result = MetadataStore::open(&index_dir.join("metadata.db"))
                     .context("failed to open metadata store");
                 match vector_metadata_result {
@@ -424,6 +815,19 @@ async fn search_hybrid_inner(
                                 if !filters.is_empty() {
                                     results.retain(|result| filters.matches(result));
                                 }
+                                let has_matches = if filters.is_empty() {
+                                    false
+                                } else {
+                                    vector_metadata.has_filter_matches(filters).unwrap_or(false)
+                                };
+                                emit_vec0_truncation_warning(
+                                    is_flat,
+                                    index_count,
+                                    clamped_requested,
+                                    fetched_for_diag,
+                                    filters.is_empty(),
+                                    has_matches,
+                                );
                                 Ok((results, embed_elapsed))
                             }
                             Err(err) => Err(err),
@@ -432,10 +836,12 @@ async fn search_hybrid_inner(
                     Err(err) => Err(VectorSearchError::StorageError(err)),
                 }
             }
-            Err(err) => Err(VectorSearchError::StorageError(
-                err.context("failed to open vector store"),
+            (None, _, None) => Err(VectorSearchError::StorageError(
+                vector_store_error
+                    .map(|e| e.context("failed to open vector store"))
+                    .unwrap_or_else(|| anyhow::anyhow!("failed to open vector store")),
             )),
-        },
+        }
     };
     let embed_elapsed = vector_outcome
         .as_ref()
@@ -557,6 +963,7 @@ pub async fn search_hybrid_reranked(
 
 /// Perform reranked hybrid search using stores retained by a reusable context.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(crate) async fn search_hybrid_reranked_with_stores(
     index_dir: &Path,
     provider: &impl EmbeddingProvider,
@@ -587,6 +994,49 @@ pub(crate) async fn search_hybrid_reranked_with_stores(
         rerank_candidates,
         vector_candidates,
         graph_augmentation_enabled,
+        crate::config::VeraConfig::default()
+            .retrieval
+            .vector_filter_during_scan_enabled(),
+        Some(stores),
+    )
+    .await
+}
+
+/// Flagged variant respecting config-override for filter-during-scan.
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+pub(crate) async fn search_hybrid_reranked_with_stores_and_flag(
+    index_dir: &Path,
+    provider: &impl EmbeddingProvider,
+    reranker: &impl Reranker,
+    bm25_query: &str,
+    vector_query: &str,
+    filters: &SearchFilters,
+    fetch_limit: usize,
+    result_limit: usize,
+    rrf_k: f64,
+    stored_dim: usize,
+    rerank_candidates: usize,
+    vector_candidates: usize,
+    graph_augmentation_enabled: bool,
+    stores: Arc<SearchStores>,
+    filter_during_scan_enabled: bool,
+) -> Result<(Vec<SearchResult>, HybridTimings), HybridSearchError> {
+    search_hybrid_reranked_inner(
+        index_dir,
+        provider,
+        reranker,
+        bm25_query,
+        vector_query,
+        filters,
+        fetch_limit,
+        result_limit,
+        rrf_k,
+        stored_dim,
+        rerank_candidates,
+        vector_candidates,
+        graph_augmentation_enabled,
+        filter_during_scan_enabled,
         Some(stores),
     )
     .await
@@ -623,7 +1073,48 @@ pub(crate) async fn search_hybrid_reranked_with_augmentation(
         rerank_candidates,
         vector_candidates,
         graph_augmentation_enabled,
+        crate::config::VeraConfig::default()
+            .retrieval
+            .vector_filter_during_scan_enabled(),
         None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn search_hybrid_reranked_with_augmentation_and_flag(
+    index_dir: &Path,
+    provider: &impl EmbeddingProvider,
+    reranker: &impl Reranker,
+    bm25_query: &str,
+    vector_query: &str,
+    filters: &SearchFilters,
+    fetch_limit: usize,
+    result_limit: usize,
+    rrf_k: f64,
+    stored_dim: usize,
+    rerank_candidates: usize,
+    vector_candidates: usize,
+    graph_augmentation_enabled: bool,
+    stores: Arc<SearchStores>,
+    filter_during_scan_enabled: bool,
+) -> Result<(Vec<SearchResult>, HybridTimings), HybridSearchError> {
+    search_hybrid_reranked_inner(
+        index_dir,
+        provider,
+        reranker,
+        bm25_query,
+        vector_query,
+        filters,
+        fetch_limit,
+        result_limit,
+        rrf_k,
+        stored_dim,
+        rerank_candidates,
+        vector_candidates,
+        graph_augmentation_enabled,
+        filter_during_scan_enabled,
+        Some(stores),
     )
     .await
 }
@@ -643,13 +1134,14 @@ async fn search_hybrid_reranked_inner(
     rerank_candidates: usize,
     vector_candidates: usize,
     graph_augmentation_enabled: bool,
+    filter_during_scan_enabled: bool,
     stores: Option<Arc<SearchStores>>,
 ) -> Result<(Vec<SearchResult>, HybridTimings), HybridSearchError> {
     let fusion_limit = rerank_candidates.max(fetch_limit);
 
     let (mut hybrid_results, mut timings) = match stores {
         Some(stores) => {
-            search_hybrid_with_stores(
+            search_hybrid_with_stores_and_flag(
                 index_dir,
                 provider,
                 bm25_query,
@@ -660,11 +1152,16 @@ async fn search_hybrid_reranked_inner(
                 stored_dim,
                 vector_candidates,
                 stores,
+                filter_during_scan_enabled,
             )
             .await?
         }
         None => {
-            search_hybrid(
+            // Direct path: respect the flag via default-config env (no SearchStores cache)
+            let flag = crate::config::VeraConfig::default()
+                .retrieval
+                .vector_filter_during_scan_enabled();
+            search_hybrid_inner(
                 index_dir,
                 provider,
                 bm25_query,
@@ -674,6 +1171,8 @@ async fn search_hybrid_reranked_inner(
                 rrf_k,
                 stored_dim,
                 vector_candidates,
+                flag,
+                None,
             )
             .await?
         }
@@ -714,6 +1213,12 @@ async fn search_hybrid_reranked_inner(
             Ok((reranked, timings))
         }
         Err(rerank_err) => {
+            if matches!(
+                rerank_err,
+                crate::retrieval::reranker::RerankerError::Cancelled
+            ) {
+                return Err(HybridSearchError::Cancelled);
+            }
             timings.reranking = Some(rerank_start.elapsed());
             warn!(
                 error = %rerank_err,
@@ -897,6 +1402,7 @@ mod shortfall_tests {
             score: 1.0 - index as f64 / 100.0,
             symbol_name: None,
             symbol_type: None,
+            part_index: None,
         }
     }
 

@@ -7,12 +7,13 @@ For the short path, use the [Quick Start](../README.md#quick-start) in the READM
 Pick whichever package manager you have:
 
 ```bash
-bunx @vera-ai/cli install   # Bun
-npx -y @vera-ai/cli install # npm
-uvx vera-ai install          # Python (uv)
+bunx @vera-ai/cli install               # Bun
+npx -y @vera-ai/cli install             # npm
+uvx vera-ai install                     # Python (uv)
+pip install vera-ai && vera-ai install  # Python (pip)
 ```
 
-The installer downloads the `vera` binary for your platform, writes a shim to a user bin directory, and installs global agent skill files. After that, `vera` is a standalone command.
+The installer downloads the `vera` binary for your platform, writes a shim to a user bin directory, and delegates to `vera agent install`, which launches an interactive scope and client selector to install skill files. After that, `vera` is a standalone command.
 
 <details>
 <summary>Other install methods</summary>
@@ -43,7 +44,7 @@ CPU, CUDA, ROCm, and OpenVINO images available. See [docker.md](docker.md).
 
 Vera's index and search always run locally. The "backend" only controls where embedding and reranking models run.
 
-The default embedding model is `minishlab/potion-code-16M-v2`, a static embedding model that runs locally on CPU on any supported machine; no GPU or ONNX Runtime needed. Jina ONNX and CodeRankEmbed are opt-in alternatives.
+The default embedding model is `minishlab/potion-code-16M-v2`, a static embedding model that runs locally on CPU on any supported machine. Jina ONNX and CodeRankEmbed are opt-in alternatives.
 
 ### API Mode
 
@@ -62,6 +63,7 @@ Many providers offer free tiers or generous trial credits. Any OpenAI-compatible
 | [Jina AI](https://jina.ai/) | Yes (1M tokens free) | Remote embedding and reranking endpoints |
 | [OpenAI](https://platform.openai.com/) | Trial credits | `text-embedding-3-small` or `text-embedding-3-large` |
 | [Voyage AI](https://www.voyageai.com/) | Free tier available | Code-optimized models (`voyage-code-3`, `rerank-2`) |
+| [Qwen via OpenRouter](https://openrouter.ai/) | Paid usage | `qwen/qwen3-embedding-8b` + `qwen/qwen3-reranker-8b` via `https://openrouter.ai/api/v1` (preset in `vera setup`) |
 | [Cohere](https://cohere.com/) | Trial key | `embed-english-v3.0` |
 
 For non-interactive setup, set the environment variables directly and add `--yes`:
@@ -81,16 +83,27 @@ export RERANKER_MODEL_API_KEY=your-key
 # export RERANKER_MODEL_ID=rerank-2
 # export RERANKER_MODEL_API_KEY=your-key
 
+# Or for Qwen via OpenRouter (paid usage, generic protocol):
+# export EMBEDDING_MODEL_BASE_URL=https://openrouter.ai/api/v1
+# export EMBEDDING_MODEL_ID=qwen/qwen3-embedding-8b
+# export EMBEDDING_MODEL_API_KEY=your-openrouter-key
+# export RERANKER_MODEL_BASE_URL=https://openrouter.ai/api/v1
+# export RERANKER_MODEL_ID=qwen/qwen3-reranker-8b
+# export RERANKER_MODEL_API_KEY=your-openrouter-key
+
 vera setup --api --yes
+# Optional reranker protocol overrides (without a TTY)
+# vera config set retrieval.reranker_protocol generic
+# vera config set retrieval.reranker_endpoint_path "/rerank"
 ```
 
-Vera automatically handles Voyage AI's rerank wire format when `RERANKER_MODEL_BASE_URL` points to `https://api.voyageai.com/v1`.
+Vera automatically handles Voyage AI's rerank wire format when `RERANKER_MODEL_BASE_URL` points to `https://api.voyageai.com/v1`. The Qwen preset uses the generic wire format (`top_n`/`results`) via `https://openrouter.ai/api/v1`.
 
 Only model calls leave your machine. Indexing, storage, and search remain local.
 
 ### CPU Local Mode
 
-The default `minishlab/potion-code-16M-v2` model runs locally on CPU on any supported machine; no GPU or ONNX Runtime needed.
+The default `minishlab/potion-code-16M-v2` model runs locally on CPU on any supported machine.
 
 ```bash
 vera setup --potion-code
@@ -205,12 +218,14 @@ bun install -g @vera-ai/cli && bunx @vera-ai/cli install
 npm install -g @vera-ai/cli && npx @vera-ai/cli install
 # uv
 uvx vera-ai install
+# pip
+pip install --upgrade vera-ai && vera-ai install
 ```
 
 ## Uninstalling
 
 ```bash
-vera uninstall   # removes config dir, skill files, PATH shim
+vera uninstall   # removes the entire Vera data directory (config, skill files, binary caches, downloaded model weights) and the PATH shim it installed
 ```
 
 ## Troubleshooting

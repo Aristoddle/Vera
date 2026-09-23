@@ -4115,6 +4115,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -4126,7 +4127,7 @@ dependencies = [
 
 [[package]]
 name = "vera2"
-version = "0.12.16-aristoddle.2"
+version = "0.12.16-aristoddle.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -4144,11 +4145,12 @@ dependencies = [
  "vera2-core",
  "vera2-mcp",
  "vera2-serve",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "vera2-core"
-version = "0.12.16-aristoddle.2"
+version = "0.12.16-aristoddle.3"
 dependencies = [
  "anyhow",
  "cap-std",
@@ -4157,6 +4159,7 @@ dependencies = [
  "flate2",
  "futures",
  "ignore",
+ "libc",
  "memmap2",
  "model2vec-rs",
  "ndarray 0.17.2",
@@ -4241,7 +4244,7 @@ dependencies = [
 
 [[package]]
 name = "vera2-mcp"
-version = "0.12.16-aristoddle.2"
+version = "0.12.16-aristoddle.3"
 dependencies = [
  "anyhow",
  "notify",
@@ -4256,7 +4259,7 @@ dependencies = [
 
 [[package]]
 name = "vera2-serve"
-version = "0.12.16-aristoddle.2"
+version = "0.12.16-aristoddle.3"
 dependencies = [
  "anyhow",
  "axum",

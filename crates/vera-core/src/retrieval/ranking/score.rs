@@ -1,6 +1,7 @@
 //! Prior scoring and result-shaping heuristics.
 
 use crate::chunk_text::file_name;
+use crate::config::{RetrievalConfig, VeraConfig};
 use crate::corpus::{ContentClass, classify_content};
 use crate::retrieval::query_classifier::QueryType;
 use crate::retrieval::query_utils::{
@@ -86,11 +87,28 @@ pub(super) const CONTENT_SYMBOL_WEIGHT_EMBEDDED: f64 = 1.5;
 /// Content-definition weight for identifier queries.
 pub(super) const CONTENT_SYMBOL_WEIGHT_IDENT: f64 = 3.0;
 
+#[allow(dead_code)]
 pub(super) fn score_prior(
     features: &QueryFeatures,
     result: &SearchResult,
     stage: RankingStage,
     filters: &SearchFilters,
+) -> f64 {
+    score_prior_with_config(
+        features,
+        result,
+        stage,
+        filters,
+        &VeraConfig::default().retrieval,
+    )
+}
+
+pub(super) fn score_prior_with_config(
+    features: &QueryFeatures,
+    result: &SearchResult,
+    stage: RankingStage,
+    filters: &SearchFilters,
+    retrieval_config: &RetrievalConfig,
 ) -> f64 {
     let stage_weight = match stage {
         RankingStage::Initial => 1.0,
@@ -234,7 +252,9 @@ pub(super) fn score_prior(
     // query keywords. Definitions are the canonical location for a concept;
     // they should strongly outrank incidental mentions. Use a weaker boost
     // for broad multi-keyword queries where the symbol match is partial.
-    if features.query_type == QueryType::NaturalLanguage
+    // Gated by ranking_definition_boost (issue #196 signal).
+    if retrieval_config.ranking_definition_boost_enabled()
+        && features.query_type == QueryType::NaturalLanguage
         && is_definition_symbol(result.symbol_type)
         && result.symbol_name.is_some()
         && let Some(symbol_name) = result.symbol_name.as_deref()
@@ -279,8 +299,9 @@ pub(super) fn score_prior(
     // boost it. This catches cases where symbol_type metadata is missing
     // or too coarse. Skip when the user wants non-source content.
     // Use a mild boost; the metadata-based definition boost above handles
-    // strong signals.
-    if features.query_type == QueryType::NaturalLanguage
+    // strong signals. Gated by ranking_definition_boost.
+    if retrieval_config.ranking_definition_boost_enabled()
+        && features.query_type == QueryType::NaturalLanguage
         && !features.keywords.is_empty()
         && !features.wants_runtime_paths
         && !features.wants_config_paths
@@ -507,6 +528,7 @@ pub(super) fn apply_keyword_path_boost(
     scores: &mut [f64],
     results: &[SearchResult],
     max_score: f64,
+    retrieval: &RetrievalConfig,
 ) {
     // Explicit runtime intent overrides filename keyword inference: a user
     // asking for the runtime extract does not want the like-named source file
@@ -516,6 +538,14 @@ pub(super) fn apply_keyword_path_boost(
     if features.query_type != QueryType::NaturalLanguage
         || features.wants_config_paths
         || features.wants_runtime_paths
+    {
+        return;
+    }
+    // Gating knob: skip symbol queries when the exact-identifier machinery
+    // is engaged. This suppresses the filename inference for symbol lookups
+    // which already have dedicated boosts.
+    if retrieval.ranking_filename_stem_skip_symbol_queries_enabled()
+        && (features.exact_identifier.is_some() || !features.embedded_symbols.is_empty())
     {
         return;
     }
@@ -532,6 +562,7 @@ pub(super) fn apply_keyword_path_boost(
         return;
     }
 
+    let min_ratio = retrieval.ranking_filename_stem_min_ratio_effective();
     let mut bonuses = Vec::with_capacity(results.len());
     {
         let mut bonus_cache: HashMap<&str, f64> = HashMap::new();
@@ -548,7 +579,7 @@ pub(super) fn apply_keyword_path_boost(
                         return 0.0;
                     }
                     let ratio = keyword_path_match_ratio(&keywords, &result.file_path);
-                    if ratio >= 0.05 {
+                    if ratio >= min_ratio {
                         KEYWORD_PATH_WEIGHT * max_score * ratio
                     } else {
                         0.0
@@ -560,6 +591,23 @@ pub(super) fn apply_keyword_path_boost(
     for (score, bonus) in scores.iter_mut().zip(bonuses) {
         *score += bonus;
     }
+}
+
+/// Backward-compatible wrapper for tests that don't pass config (defaults preserved).
+#[allow(dead_code)]
+pub(super) fn apply_keyword_path_boost_legacy(
+    features: &QueryFeatures,
+    scores: &mut [f64],
+    results: &[SearchResult],
+    max_score: f64,
+) {
+    apply_keyword_path_boost(
+        features,
+        scores,
+        results,
+        max_score,
+        &RetrievalConfig::default(),
+    )
 }
 
 /// Pool-relative content-based symbol definition boost. A chunk whose
@@ -639,6 +687,113 @@ pub(super) fn apply_content_symbol_boost(
     }
 }
 
+/// Multiplicative path penalty factor for test/compat/example directories.
+/// ~0.3× as hypothesized in #196: boilerplate / fixture / example directories
+/// are keyword-dense but rarely contain the implementation sought. Multiplying
+/// (rather than subtracting) demotes proportionally to retrieval confidence,
+/// preserving ordering among non-penalized candidates while consistently
+/// demoting penalized ones.
+pub(super) const MULTIPLICATIVE_PATH_PENALTY_FACTOR: f64 = 0.3;
+
+/// Shared directory-classification constants (single definition to prevent drift).
+const TEST_DIRS: &[&str] = &[
+    "t",
+    "test",
+    "tests",
+    "testing",
+    "__tests__",
+    "spec",
+    "specs",
+    "testdata",
+    "fixture",
+    "fixtures",
+];
+const EXAMPLE_DIRS: &[&str] = &[
+    "example",
+    "examples",
+    "sample",
+    "samples",
+    "demo",
+    "demos",
+    "bench",
+    "benches",
+    "benchmark",
+    "benchmarks",
+];
+
+/// Apply the ~0.3× multiplicative penalty for test/compat/example paths.
+///
+/// Respects the existing boost-directory gating (definition boost's
+/// `wants_*` checks) so explicit requests for those paths are not penalized.
+/// A file is penalized if its path lies in `tests/`, `compat/`, or
+/// `examples/` (or is classified as `Test`/`Example`/`Bench`) and the query
+/// does not ask for that category. The penalty multiplies the score, so two
+/// equally-scoring candidates (`src/` vs `tests/`) will rank `src/` higher
+/// when the knob is on.
+pub(super) fn apply_multiplicative_path_penalty(
+    features: &QueryFeatures,
+    scores: &mut [f64],
+    results: &[SearchResult],
+) {
+    for (score, result) in scores.iter_mut().zip(results) {
+        let lower = result.file_path.to_ascii_lowercase();
+        let role = classify_content(&result.file_path, result.language, &result.content);
+        let mut penalized = false;
+
+        // Test / fixture penalization: mirrors the additive penalty's
+        // ContentClass gate plus the definition-boost directory gating so
+        // both signals respect the same explicit-request logic.
+        if !features.wants_test_paths
+            && (matches!(role, ContentClass::Test)
+                || definition_site_role_blocked_is_test(features, result))
+        {
+            penalized = true;
+        }
+        if !penalized
+            && !features.wants_example_paths
+            && (matches!(role, ContentClass::Example | ContentClass::Bench)
+                || definition_site_role_blocked_is_example(features, result))
+        {
+            penalized = true;
+        }
+        if !penalized && !features.wants_compat_paths && is_compat_path(&lower) {
+            penalized = true;
+        }
+
+        if penalized {
+            *score *= MULTIPLICATIVE_PATH_PENALTY_FACTOR;
+        }
+    }
+}
+
+fn definition_site_role_blocked_is_test(features: &QueryFeatures, result: &SearchResult) -> bool {
+    let lower = result.file_path.to_ascii_lowercase();
+    let mut parts = lower.rsplit('/');
+    let filename = parts.next().unwrap_or("");
+    let in_test_dir = parts.any(|dir| TEST_DIRS.contains(&dir));
+    if in_test_dir || is_test_filename(filename) {
+        return !features.wants_test_paths;
+    }
+    false
+}
+
+fn definition_site_role_blocked_is_example(
+    features: &QueryFeatures,
+    result: &SearchResult,
+) -> bool {
+    let lower = result.file_path.to_ascii_lowercase();
+    let mut parts = lower.rsplit('/');
+    let filename = parts.next().unwrap_or("");
+    let in_example_dir = parts.clone().any(|dir| EXAMPLE_DIRS.contains(&dir));
+    // is_test_filename part already handled in test check; example only cares about dir
+    if in_example_dir {
+        return !features.wants_example_paths;
+    }
+    // also treat example-like filenames conservatively? filename alone not penalized
+    let _ = filename;
+    false
+}
+
 /// A chunk counts as a definition site for the content-symbol boost only
 /// when its path marks it as source-like. Definitions in test, example, and
 /// bench trees are fixtures or usage samples; they qualify only when the
@@ -648,30 +803,6 @@ pub(super) fn apply_content_symbol_boost(
 /// module named `testing.py` (click's CliRunner lives in
 /// src/click/testing.py) or `example.py` is still a definition site.
 fn definition_site_role_blocked(features: &QueryFeatures, result: &SearchResult) -> bool {
-    const TEST_DIRS: &[&str] = &[
-        "t",
-        "test",
-        "tests",
-        "testing",
-        "__tests__",
-        "spec",
-        "specs",
-        "testdata",
-        "fixture",
-        "fixtures",
-    ];
-    const EXAMPLE_DIRS: &[&str] = &[
-        "example",
-        "examples",
-        "sample",
-        "samples",
-        "demo",
-        "demos",
-        "bench",
-        "benches",
-        "benchmark",
-        "benchmarks",
-    ];
     let lower = result.file_path.to_ascii_lowercase();
     let mut parts = lower.rsplit('/');
     let filename = parts.next().unwrap_or("");
@@ -862,7 +993,7 @@ fn rest_starts_with_symbol(rest: &str, symbol: &str, case_insensitive: bool) -> 
 
 /// Fraction of query keywords that match the file stem's or immediate parent
 /// directory's sub-tokens (exact, or prefix with a 3-char minimum).
-fn keyword_path_match_ratio(keywords: &[&str], file_path: &str) -> f64 {
+pub(crate) fn keyword_path_match_ratio(keywords: &[&str], file_path: &str) -> f64 {
     if keywords.is_empty() {
         return 0.0;
     }

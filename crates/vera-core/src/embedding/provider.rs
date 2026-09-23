@@ -396,6 +396,7 @@ pub struct OpenAiProvider {
 impl OpenAiProvider {
     /// Create a new provider from configuration.
     pub fn new(config: EmbeddingProviderConfig) -> Result<Self> {
+        crate::endpoint_guard::check_model_endpoint("embedding", &config.base_url)?;
         crate::init_tls();
         let client = reqwest::Client::builder()
             .timeout(config.timeout)
@@ -912,6 +913,8 @@ fn context_size_info(error: &EmbeddingError) -> Option<ContextSizeInfo> {
         && !lower.contains("max allowed tokens per submitted batch")
         && !lower.contains("maximum input length")
         && !lower.contains("maximum context length")
+        && !lower.contains("exceeds model maximum")
+        && !lower.contains("input length")
     {
         return None;
     }
@@ -924,6 +927,8 @@ fn context_size_info(error: &EmbeddingError) -> Option<ContextSizeInfo> {
     static MAX_BATCH_TOKENS_RE: OnceLock<Regex> = OnceLock::new();
     static BATCH_TOKENS_RE: OnceLock<Regex> = OnceLock::new();
     static MAX_INPUT_LENGTH_RE: OnceLock<Regex> = OnceLock::new();
+    static MODEL_MAXIMUM_RE: OnceLock<Regex> = OnceLock::new();
+    static INPUT_LENGTH_RE: OnceLock<Regex> = OnceLock::new();
     let n_ctx_re = N_CTX_RE.get_or_init(|| Regex::new(r#""n_ctx"\s*:\s*(\d+)"#).unwrap());
     let max_context_re =
         MAX_CONTEXT_RE.get_or_init(|| Regex::new(r"max context size \((\d+)").unwrap());
@@ -941,6 +946,10 @@ fn context_size_info(error: &EmbeddingError) -> Option<ContextSizeInfo> {
     //   `This model's maximum context length is 8192 tokens`         (completions-shaped)
     let max_input_length_re = MAX_INPUT_LENGTH_RE
         .get_or_init(|| Regex::new(r"maximum (?:input|context) length is (\d+)").unwrap());
+    let model_maximum_re =
+        MODEL_MAXIMUM_RE.get_or_init(|| Regex::new(r"model maximum (\d+)").unwrap());
+    let input_length_re =
+        INPUT_LENGTH_RE.get_or_init(|| Regex::new(r"input length (\d+)").unwrap());
 
     let max_tokens = n_ctx_re
         .captures(&lower)
@@ -957,6 +966,11 @@ fn context_size_info(error: &EmbeddingError) -> Option<ContextSizeInfo> {
                 .captures(&lower)
                 .and_then(|caps| caps.get(1))
         })
+        .or_else(|| {
+            model_maximum_re
+                .captures(&lower)
+                .and_then(|caps| caps.get(1))
+        })
         .and_then(|capture| capture.as_str().parse::<usize>().ok())
         .or(Some(8192))?;
 
@@ -970,6 +984,11 @@ fn context_size_info(error: &EmbeddingError) -> Option<ContextSizeInfo> {
         })
         .or_else(|| {
             batch_tokens_re
+                .captures(&lower)
+                .and_then(|caps| caps.get(1))
+        })
+        .or_else(|| {
+            input_length_re
                 .captures(&lower)
                 .and_then(|caps| caps.get(1))
         })
@@ -1935,6 +1954,7 @@ mod tests {
             language: crate::types::Language::Rust,
             symbol_type: None,
             symbol_name: None,
+            part_index: None,
         }];
         let progress_events = AtomicUsize::new(0);
 
@@ -1992,6 +2012,7 @@ mod tests {
             language: crate::types::Language::Rust,
             symbol_type: None,
             symbol_name: None,
+            part_index: None,
         }];
         let provider = RecordingProvider {
             seen: Mutex::new(Vec::new()),
@@ -2043,6 +2064,7 @@ mod tests {
             language: crate::types::Language::Rust,
             symbol_type: None,
             symbol_name: None,
+            part_index: None,
         }];
         let provider = RecordingProvider {
             seen: Mutex::new(Vec::new()),

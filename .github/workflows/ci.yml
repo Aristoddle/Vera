@@ -3,14 +3,8 @@ name: CI
 on:
   push:
     branches: [master]
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
   pull_request:
     branches: [master]
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
 
 permissions:
   contents: read
@@ -18,11 +12,16 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# CI runs on every push and PR, so it uses stock GitHub-hosted runners (free
+# for public repos) and never draws down Blacksmith minutes; those are
+# reserved for the tag-triggered release workflow. Stock runners are 4-vcpu
+# against Blacksmith's 8/16-vcpu labels, so timeouts are padded for the
+# slower cold builds.
 jobs:
   validate:
     name: Validate (stable)
-    runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -69,8 +68,8 @@ jobs:
 
   msrv:
     name: MSRV Check (1.88)
-    runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -96,3 +95,37 @@ jobs:
 
       - name: Check compilation against MSRV
         run: cargo check --workspace --all-targets
+
+  windows-probe:
+    name: Windows D3D12 probe (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Configure sccache
+        shell: bash
+        run: |
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+
+      - name: Set MSVC CRT flags
+        shell: bash
+        run: |
+          echo "CFLAGS=/MD" >> "$GITHUB_ENV"
+          echo "CXXFLAGS=/MD" >> "$GITHUB_ENV"
+
+      - name: Download vendored grammars
+        shell: bash
+        run: bash scripts/bootstrap-vendored-grammars.sh
+
+      # Executes has_directx12_adapter against the runner's real d3d12.dll and
+      # prints the raw HRESULT, so the log is field evidence for #248.
+      - name: Run setup probe tests on real Windows
+        run: cargo test -p vera-cli --bin vera setup -- --nocapture

@@ -6,10 +6,21 @@
 //! metadata store. Finds semantically related code even when query terms
 //! don't appear literally in results (e.g., "memory allocation" finds `alloc`).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tracing::{debug, warn};
+
+static LAST_HYDRATION_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+pub fn last_hydration_count() -> usize {
+    LAST_HYDRATION_COUNT.load(Ordering::Relaxed)
+}
+
+pub fn reset_last_hydration_count() {
+    LAST_HYDRATION_COUNT.store(0, Ordering::Relaxed);
+}
 
 use crate::embedding::{EmbeddingError, EmbeddingProvider};
 use crate::storage::metadata::MetadataStore;
@@ -25,6 +36,11 @@ pub enum VectorSearchError {
         #[from]
         source: EmbeddingError,
     },
+
+    /// Eligibility doubt — stale/corrupted/inconsistent/IO — caller should
+    /// fall back to the legacy whole-index fetch; not a hard failure.
+    #[error("eligibility doubt: {0}")]
+    EligibilityDoubt(#[from] crate::storage::eligibility::EligibilityError),
 
     /// Storage or metadata error.
     #[error("storage error: {0:#}")]
@@ -145,8 +161,15 @@ fn search_vector_from_embedding(
     query_embedding: &[f32],
 ) -> Result<Vec<SearchResult>, VectorSearchError> {
     // 1. Search the vector store for nearest neighbors.
-    let (requested, candidates) = candidate_pool(limit);
-    match candidate_pool_saturation(limit, requested, candidates) {
+    // Upstream v1.4: clamp the pool to the real index size; the flat scan
+    // (default since v1.4.0) is not bounded by the sqlite-vec KNN cap.
+    let index_count = vector_store.count().unwrap_or(usize::MAX as u64) as usize;
+    let is_flat = vector_store.is_flat();
+    let (requested, candidates) = candidate_pool(limit, index_count, is_flat);
+    // Fork (TP-1122): classify vec0 saturation truthfully. The caller target
+    // is also clamped to the index size so a small index never "truncates".
+    let target = limit.min(index_count);
+    match candidate_pool_saturation(target, requested, candidates) {
         CandidatePoolSaturation::TargetTruncated => {
             // Deliberately without the query text: default-visible logs must
             // not promote user content. This is a real degraded result pool:
@@ -190,6 +213,7 @@ fn search_vector_from_embedding(
         .iter()
         .map(|vr| vr.chunk_id.clone())
         .collect();
+    LAST_HYDRATION_COUNT.store(ids.len(), Ordering::Relaxed);
     let mut chunk_by_id = metadata_store.get_chunks_by_ids(&ids).map_err(|e| {
         VectorSearchError::StorageError(e.context("failed to batch-fetch chunk metadata"))
     })?;
@@ -224,23 +248,172 @@ fn search_vector_from_embedding(
     Ok(results)
 }
 
-/// Size the KNN request for a caller-selected pool, bounded by the backend cap.
+/// Size the KNN request for a caller-selected pool, bounded by the backend cap
+/// and the real index size.
 ///
 /// Returns `(requested, fetched)`. Extra candidates are fetched to absorb chunks
 /// whose metadata has gone missing, without doubling an already-large pool.
+/// The requested pool is first clamped to the actual index size so below-cap
+/// indexes never appear to exceed the cap. The fetched pool is bounded by
+/// `MAX_KNN_K` only on the vec0 path; flat honors the full requested depth.
 ///
-/// The two values differ once the compounded over-fetch runs past
-/// [`MAX_KNN_K`]. Callers stack several multipliers before reaching here (query
-/// type, then a filter over-fetch, then this one), so a natural-language query
-/// with an active filter can ask for more than sqlite-vec will serve. Bounding
-/// it here rather than letting the storage layer clamp keeps the ceiling
-/// visible to the one place that can report it; the same `k` reaches sqlite-vec
-/// either way, so ranking is unchanged.
-fn candidate_pool(limit: usize) -> (usize, usize) {
+/// The two values differ once the compounded over-fetch runs past the backend
+/// cap. Callers stack several multipliers before reaching here (query type, then
+/// a filter over-fetch, then this one), so a natural-language query with an
+/// active filter can ask for more than sqlite-vec will serve on the vec0 path.
+pub(crate) fn candidate_pool(limit: usize, index_count: usize, is_flat: bool) -> (usize, usize) {
     let requested = limit
         .saturating_add(limit / 2)
         .max(limit.saturating_add(10));
-    (requested, requested.min(MAX_KNN_K))
+    let clamped_requested = requested.min(index_count);
+    let fetched = if is_flat {
+        clamped_requested
+    } else {
+        clamped_requested.min(MAX_KNN_K)
+    };
+    (clamped_requested, fetched)
+}
+
+pub(crate) async fn search_vector_with_cached_stores_filtered_timed(
+    vector_store: &std::sync::Mutex<VectorStore>,
+    metadata_store: &std::sync::Mutex<MetadataStore>,
+    provider: &impl EmbeddingProvider,
+    query: &str,
+    limit: usize,
+    map: &crate::storage::eligibility::EligibilityMap,
+    query_elig: &crate::storage::eligibility::QueryEligibility,
+) -> Result<(Vec<SearchResult>, Duration), VectorSearchError> {
+    if limit == 0 || query_elig.is_empty() {
+        LAST_HYDRATION_COUNT.store(0, Ordering::Relaxed);
+        return Ok((Vec::new(), Duration::ZERO));
+    }
+    let stored_dim = vector_store
+        .lock()
+        .map_err(|_| {
+            VectorSearchError::StorageError(anyhow::anyhow!("vector store lock poisoned"))
+        })?
+        .dim();
+    let embed_start = Instant::now();
+    let query_embedding = generate_query_embedding(provider, query, stored_dim).await?;
+    let embed_elapsed = embed_start.elapsed();
+    debug!(
+        query = query,
+        dim = query_embedding.len(),
+        "generated query embedding (filtered)"
+    );
+    let vector_store = vector_store.lock().map_err(|_| {
+        VectorSearchError::StorageError(anyhow::anyhow!("vector store lock poisoned"))
+    })?;
+    let metadata_store = metadata_store.lock().map_err(|_| {
+        VectorSearchError::StorageError(anyhow::anyhow!("metadata store lock poisoned"))
+    })?;
+    let results = search_vector_from_embedding_filtered(
+        &vector_store,
+        &metadata_store,
+        query,
+        limit,
+        &query_embedding,
+        map,
+        query_elig,
+    )?;
+    Ok((results, embed_elapsed))
+}
+
+#[allow(dead_code)]
+pub(crate) async fn search_vector_with_stores_filtered_timed(
+    vector_store: &VectorStore,
+    metadata_store: &MetadataStore,
+    provider: &impl EmbeddingProvider,
+    query: &str,
+    limit: usize,
+    map: &crate::storage::eligibility::EligibilityMap,
+    query_elig: &crate::storage::eligibility::QueryEligibility,
+) -> Result<(Vec<SearchResult>, Duration), VectorSearchError> {
+    if limit == 0 || query_elig.is_empty() {
+        LAST_HYDRATION_COUNT.store(0, Ordering::Relaxed);
+        return Ok((Vec::new(), Duration::ZERO));
+    }
+    let stored_dim = vector_store.dim();
+    let embed_start = Instant::now();
+    let query_embedding = generate_query_embedding(provider, query, stored_dim).await?;
+    let embed_elapsed = embed_start.elapsed();
+    let results = search_vector_from_embedding_filtered(
+        vector_store,
+        metadata_store,
+        query,
+        limit,
+        &query_embedding,
+        map,
+        query_elig,
+    )?;
+    Ok((results, embed_elapsed))
+}
+
+pub(crate) fn search_vector_from_embedding_filtered(
+    vector_store: &VectorStore,
+    metadata_store: &MetadataStore,
+    query: &str,
+    limit: usize,
+    query_embedding: &[f32],
+    map: &crate::storage::eligibility::EligibilityMap,
+    query_elig: &crate::storage::eligibility::QueryEligibility,
+) -> Result<Vec<SearchResult>, VectorSearchError> {
+    if query_elig.is_empty() {
+        LAST_HYDRATION_COUNT.store(0, Ordering::Relaxed);
+        return Ok(Vec::new());
+    }
+    let index_count = vector_store.count().unwrap_or(usize::MAX as u64) as usize;
+    let is_flat = vector_store.is_flat();
+    // Use candidate_pool to absorb missing-metadata overfetch, same as unfiltered path.
+    let (_requested, candidates) = candidate_pool(limit, index_count, is_flat);
+    let vector_results = vector_store
+        .search_filtered(query_embedding, candidates, map, query_elig)
+        .map_err(|e| {
+            if e.downcast_ref::<crate::storage::eligibility::EligibilityError>()
+                .is_some()
+                || e.chain().any(|c| {
+                    c.downcast_ref::<crate::storage::eligibility::EligibilityError>()
+                        .is_some()
+                })
+            {
+                VectorSearchError::EligibilityDoubt(
+                    crate::storage::eligibility::EligibilityError::Inconsistent(format!("{e:#}")),
+                )
+            } else {
+                VectorSearchError::StorageError(e.context("filtered vector search failed"))
+            }
+        })?;
+    debug!(
+        query = query,
+        raw_results = vector_results.len(),
+        "filtered vector search returned candidates"
+    );
+    let ids: Vec<String> = vector_results
+        .iter()
+        .map(|vr| vr.chunk_id.clone())
+        .collect();
+    LAST_HYDRATION_COUNT.store(ids.len(), Ordering::Relaxed);
+    let mut chunk_by_id = metadata_store.get_chunks_by_ids(&ids).map_err(|e| {
+        VectorSearchError::StorageError(e.context("failed to batch-fetch chunk metadata"))
+    })?;
+    let mut results = Vec::with_capacity(vector_results.len());
+    for vr in &vector_results {
+        let Some(chunk) = chunk_by_id.remove(&vr.chunk_id) else {
+            debug!(chunk_id = %vr.chunk_id, "chunk metadata not found, skipping (filtered)");
+            continue;
+        };
+        let score = distance_to_similarity(vr.distance);
+        results.push(chunk.into_search_result(score));
+        if results.len() >= limit {
+            break;
+        }
+    }
+    debug!(
+        query = query,
+        returned = results.len(),
+        "filtered vector search complete"
+    );
+    Ok(results)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,27 +502,39 @@ mod tests {
 
     /// The pool must never ask sqlite-vec for more than it will serve, and must
     /// report the shortfall so a degraded pool is diagnosable rather than silent.
+    /// The pool is also clamped to the real index size, so below-cap indexes stay quiet.
     #[test]
     fn candidate_pool_is_bounded_by_the_knn_cap() {
-        // Below the cap the metadata over-fetch is untouched.
-        assert_eq!(candidate_pool(10), (20, 20));
-        assert_eq!(candidate_pool(100), (150, 150));
+        let large = 20_000;
+        // Below the cap the metadata over-fetch is untouched (vec0 path).
+        assert_eq!(candidate_pool(10, large, false), (20, 20));
+        assert_eq!(candidate_pool(100, large, false), (150, 150));
 
-        // At and above it, the request is reported but not made.
-        let (requested, fetched) = candidate_pool(MAX_KNN_K);
+        // At and above it, the request is reported but not made on vec0.
+        let (requested, fetched) = candidate_pool(MAX_KNN_K, large, false);
         assert!(
             requested > MAX_KNN_K,
             "over-fetch should exceed the cap here"
         );
         assert_eq!(fetched, MAX_KNN_K);
 
-        // No caller can push the fetch past the cap, and none can overflow it.
-        assert_eq!(candidate_pool(usize::MAX).1, MAX_KNN_K);
+        // No caller can push the fetch past the cap on vec0, and none can overflow it.
+        assert_eq!(candidate_pool(usize::MAX, large, false).1, MAX_KNN_K);
+
+        // Flat path is not bounded by the cap, only by the index size.
+        let (req_flat, fetch_flat) = candidate_pool(MAX_KNN_K, large, true);
+        assert_eq!(req_flat, 6_144);
+        assert_eq!(fetch_flat, 6_144);
+
+        // Pool never exceeds the real index size, regardless of backend.
+        assert_eq!(candidate_pool(100, 50, false), (50, 50));
+        assert_eq!(candidate_pool(100, 50, true), (50, 50));
+        assert_eq!(candidate_pool(10, 10, false), (10, 10));
     }
 
     #[test]
     fn candidate_pool_saturation_distinguishes_cushion_from_target_truncation() {
-        let (requested, fetched) = candidate_pool(3_200);
+        let (requested, fetched) = candidate_pool(3_200, 1_000_000, false);
         assert_eq!((requested, fetched), (4_800, MAX_KNN_K));
         assert_eq!(
             candidate_pool_saturation(3_200, requested, fetched),
@@ -358,7 +543,7 @@ mod tests {
         );
 
         let target = MAX_KNN_K;
-        let (requested, fetched) = candidate_pool(target);
+        let (requested, fetched) = candidate_pool(target, 1_000_000, false);
         assert_eq!(
             candidate_pool_saturation(target, requested, fetched),
             CandidatePoolSaturation::CushionOnly,
@@ -366,14 +551,14 @@ mod tests {
         );
 
         let target = MAX_KNN_K + 1;
-        let (requested, fetched) = candidate_pool(target);
+        let (requested, fetched) = candidate_pool(target, 1_000_000, false);
         assert_eq!(
             candidate_pool_saturation(target, requested, fetched),
             CandidatePoolSaturation::TargetTruncated,
             "warn only when the backend cap is below the caller target",
         );
 
-        let (requested, fetched) = candidate_pool(100);
+        let (requested, fetched) = candidate_pool(100, 1_000_000, false);
         assert_eq!(
             candidate_pool_saturation(100, requested, fetched),
             CandidatePoolSaturation::None,
@@ -395,6 +580,7 @@ mod tests {
                 language: Language::Rust,
                 symbol_type: Some(SymbolType::Function),
                 symbol_name: Some("alloc_page".to_string()),
+                part_index: None,
             },
             Chunk {
                 id: "src/alloc.rs:1".to_string(),
@@ -408,6 +594,7 @@ mod tests {
                 language: Language::Rust,
                 symbol_type: Some(SymbolType::Function),
                 symbol_name: Some("dealloc_page".to_string()),
+                part_index: None,
             },
             Chunk {
                 id: "src/auth.rs:0".to_string(),
@@ -421,6 +608,7 @@ mod tests {
                 language: Language::Rust,
                 symbol_type: Some(SymbolType::Function),
                 symbol_name: Some("authenticate".to_string()),
+                part_index: None,
             },
             Chunk {
                 id: "src/db.py:0".to_string(),
@@ -436,6 +624,7 @@ mod tests {
                 language: Language::Python,
                 symbol_type: Some(SymbolType::Class),
                 symbol_name: Some("DatabaseConnection".to_string()),
+                part_index: None,
             },
             Chunk {
                 id: "src/cache.go:0".to_string(),
@@ -451,6 +640,7 @@ mod tests {
                 language: Language::Go,
                 symbol_type: Some(SymbolType::Function),
                 symbol_name: Some("NewLRUCache".to_string()),
+                part_index: None,
             },
             Chunk {
                 id: "src/server.ts:0".to_string(),
@@ -465,6 +655,7 @@ mod tests {
                 language: Language::TypeScript,
                 symbol_type: Some(SymbolType::Function),
                 symbol_name: Some("handleRequest".to_string()),
+                part_index: None,
             },
         ]
     }
@@ -598,7 +789,9 @@ mod tests {
     // ── search_vector_with_stores tests ──────────────────────────────
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn search_returns_results_for_indexed_content() {
+        let _guard = crate::test_serial::counter_guard();
         let dim = 8;
         let (vector_store, metadata_store) = setup_test_stores(dim).await;
         let provider = MockProvider::new(dim);
@@ -612,7 +805,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn results_sorted_by_score_descending() {
+        let _guard = crate::test_serial::counter_guard();
         let dim = 8;
         let (vector_store, metadata_store) = setup_test_stores(dim).await;
         let provider = MockProvider::new(dim);
@@ -642,7 +837,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn results_include_full_metadata() {
+        let _guard = crate::test_serial::counter_guard();
         let dim = 8;
         let (vector_store, metadata_store) = setup_test_stores(dim).await;
         let provider = MockProvider::new(dim);
@@ -664,7 +861,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn search_respects_limit() {
+        let _guard = crate::test_serial::counter_guard();
         let dim = 8;
         let (vector_store, metadata_store) = setup_test_stores(dim).await;
         let provider = MockProvider::new(dim);
@@ -678,7 +877,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn search_zero_limit_skips_embedding() {
+        let _guard = crate::test_serial::counter_guard();
         let dim = 8;
         let vector_store = VectorStore::open_in_memory(dim).unwrap();
         let metadata_store = MetadataStore::open_in_memory().unwrap();
@@ -695,7 +896,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn scores_are_positive_and_bounded() {
+        let _guard = crate::test_serial::counter_guard();
         let dim = 8;
         let (vector_store, metadata_store) = setup_test_stores(dim).await;
         let provider = MockProvider::new(dim);
@@ -717,7 +920,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn search_with_embedding_error_returns_error() {
+        let _guard = crate::test_serial::counter_guard();
         let dim = 8;
         let (vector_store, metadata_store) = setup_test_stores(dim).await;
         let provider = MockProvider::failing(EmbeddingError::ConnectionError {
@@ -738,7 +943,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn search_returns_results_from_multiple_languages() {
+        let _guard = crate::test_serial::counter_guard();
         let dim = 8;
         let (vector_store, metadata_store) = setup_test_stores(dim).await;
         let provider = MockProvider::new(dim);
@@ -762,7 +969,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn search_with_truncation() {
+        let _guard = crate::test_serial::counter_guard();
         // Provider returns 16-dim vectors, but store uses 8-dim.
         let dim = 8;
         let (vector_store, metadata_store) = setup_test_stores(dim).await;
@@ -781,7 +990,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn empty_vector_store_returns_empty_results() {
+        let _guard = crate::test_serial::counter_guard();
         let dim = 8;
         let vector_store = VectorStore::open_in_memory(dim).unwrap();
         let metadata_store = MetadataStore::open_in_memory().unwrap();
@@ -796,7 +1007,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn batch_chunk_fetch_preserves_vector_distance_order() {
+        let _guard = crate::test_serial::counter_guard();
         // Regression test for the N+1 -> batch fetch change: insert chunks
         // in an order different from the requested id order, and assert the
         // search results come back in vector-distance order (the order `vr`
@@ -820,6 +1033,7 @@ mod tests {
                 language: Language::Rust,
                 symbol_type: Some(SymbolType::Function),
                 symbol_name: Some("a".to_string()),
+                part_index: None,
             },
             Chunk {
                 id: "b".to_string(),
@@ -830,6 +1044,7 @@ mod tests {
                 language: Language::Rust,
                 symbol_type: Some(SymbolType::Function),
                 symbol_name: Some("b".to_string()),
+                part_index: None,
             },
             Chunk {
                 id: "c".to_string(),
@@ -840,6 +1055,7 @@ mod tests {
                 language: Language::Rust,
                 symbol_type: Some(SymbolType::Function),
                 symbol_name: Some("c".to_string()),
+                part_index: None,
             },
         ];
         metadata_store.insert_chunks(&chunks).unwrap();
@@ -910,7 +1126,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn result_content_matches_source_chunk() {
+        let _guard = crate::test_serial::counter_guard();
         let dim = 8;
         let chunks = sample_chunks();
         let (vector_store, metadata_store) = setup_test_stores(dim).await;

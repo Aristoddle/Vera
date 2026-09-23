@@ -61,6 +61,7 @@ impl CompletionClientConfig {
         if base_url.is_empty() {
             return Err(anyhow!("VERA_COMPLETION_BASE_URL is empty"));
         }
+        crate::endpoint_guard::check_model_endpoint("completion", &base_url)?;
         if model_id.is_empty() {
             return Err(anyhow!("VERA_COMPLETION_MODEL_ID is empty"));
         }

@@ -17,9 +17,10 @@ pub mod chunk_text;
 pub mod corpus;
 pub mod discovery;
 pub mod embedding;
+pub mod endpoint_guard;
 pub mod git_scope;
 
-pub use cancellation::CancellationToken;
+pub use cancellation::{CancellationToken, Cancelled, is_cancel_error};
 
 /// Install the rustls crypto provider (ring). Safe to call multiple times.
 pub fn init_tls() {
@@ -46,3 +47,14 @@ pub mod stats;
 
 #[cfg(test)]
 mod test_env;
+
+#[cfg(test)]
+pub(crate) mod test_serial {
+    use std::sync::Mutex;
+    pub static COUNTER_SERIAL: Mutex<()> = Mutex::new(());
+    pub fn counter_guard() -> std::sync::MutexGuard<'static, ()> {
+        COUNTER_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}

@@ -8,7 +8,10 @@ use anyhow::{Context, bail};
 use vera_core::config::InferenceBackend;
 use vera_core::indexing::IndexProgress;
 
-use crate::helpers::{cancel_task_on_signal, print_human_summary, wait_for_interrupt};
+use crate::helpers::{
+    cancel_task_on_signal, finalize_progress_ui, handle_embedding_done, print_human_summary,
+    render_embed_display, stop_embed_spinner_on_parsing_done, wait_for_interrupt,
+};
 use crate::state;
 
 /// Run the `vera index <path>` command.
@@ -120,37 +123,53 @@ pub fn execute(
     }
 
     let multi = cliclack::multi_progress("Indexing...");
-    let spinner = Arc::new(multi.add(cliclack::spinner()));
-    spinner.start("Discovering files...");
-    let embed_bar: Arc<cliclack::ProgressBar> = Arc::new(multi.add(cliclack::progress_bar(0)));
-    let embed_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let parse_spinner = Arc::new(multi.add(cliclack::spinner()));
+    parse_spinner.start("Discovering files...");
 
-    let spinner_ref = Arc::clone(&spinner);
-    let embed_bar_ref = embed_bar.clone();
-    let embed_started_ref = embed_started.clone();
+    // Honest denominator: while parsing is still open, the embedding indicator
+    // is open-ended (count without total / spinner) because cliclack 0.5.6 has
+    // no unset-length API. Once `ParsingDone` arrives we switch to a fixed
+    // total. The pure state machine lives in `vera_core::indexing::progress`.
+    let tracker = Arc::new(std::sync::Mutex::new(
+        vera_core::indexing::progress::HonestProgressTracker::new(),
+    ));
+    let embed_spinner: Arc<std::sync::Mutex<Option<Arc<cliclack::ProgressBar>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let embed_bar: Arc<std::sync::Mutex<Option<Arc<cliclack::ProgressBar>>>> =
+        Arc::new(std::sync::Mutex::new(None));
 
-    let on_progress = move |event: IndexProgress| match event {
-        IndexProgress::DiscoveryDone { file_count } => {
-            spinner_ref.stop(format!("Discovered {file_count} files"));
-            spinner_ref.start("Parsing files...");
-        }
-        IndexProgress::ParsingDone { chunk_count } => {
-            spinner_ref.start(format!("Parsed into {chunk_count} chunks"));
-            spinner_ref.stop(format!("Parsed into {chunk_count} chunks"));
-        }
-        IndexProgress::EmbeddingProgress { done, total } => {
-            embed_bar_ref.set_length(total as u64);
-            if !embed_started_ref.load(std::sync::atomic::Ordering::Relaxed) {
-                embed_started_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                embed_bar_ref.start("Generating embeddings...");
+    let parse_spinner_ref = Arc::clone(&parse_spinner);
+    let tracker_ref = Arc::clone(&tracker);
+    let embed_spinner_ref = Arc::clone(&embed_spinner);
+    let embed_bar_ref = Arc::clone(&embed_bar);
+    let multi_ref = multi.clone();
+
+    let on_progress = move |event: IndexProgress| {
+        // Update the pure tracker and decide what to render.
+        let display = {
+            let mut guard = tracker_ref.lock().unwrap();
+            guard.handle(&event)
+        };
+        match event {
+            IndexProgress::DiscoveryDone { file_count } => {
+                parse_spinner_ref.stop(format!("Discovered {file_count} files"));
+                parse_spinner_ref.start("Parsing files...");
             }
-            embed_bar_ref.set_position(done as u64);
-            embed_bar_ref.set_message(format!("Generating embeddings ({done}/{total})"));
+            IndexProgress::ParsingDone { chunk_count } => {
+                parse_spinner_ref.stop(format!("Parsed into {chunk_count} chunks"));
+                stop_embed_spinner_on_parsing_done(
+                    &embed_spinner_ref,
+                    format!("Parsed into {chunk_count} chunks — finalizing embeddings..."),
+                );
+            }
+            IndexProgress::EmbeddingProgress { .. } => {
+                render_embed_display(display, &embed_spinner_ref, &embed_bar_ref, &multi_ref);
+            }
+            IndexProgress::EmbeddingDone { .. } => {
+                handle_embedding_done(display, &embed_spinner_ref, &embed_bar_ref, &multi_ref);
+            }
+            IndexProgress::StorageDone => {}
         }
-        IndexProgress::EmbeddingDone { count } => {
-            embed_bar_ref.stop(format!("Generated {count} embeddings"));
-        }
-        IndexProgress::StorageDone => {}
     };
 
     let cancellation = vera_core::CancellationToken::new();
@@ -174,7 +193,7 @@ pub fn execute(
         cancellation,
         "indexing",
     ));
-    multi.stop();
+    finalize_progress_ui(&result, &parse_spinner, &embed_spinner, &embed_bar, &multi);
 
     result.context("indexing failed")
 }

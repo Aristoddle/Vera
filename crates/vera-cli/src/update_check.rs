@@ -4,8 +4,8 @@
 //! 1. **Skill staleness** — compares binary version against `.version` files
 //!    written by `vera agent install` into each agent client's skill directory.
 //! 2. **Binary staleness** — fetches the latest release tag from GitHub (cached
-//!    for 24 hours in `~/.vera/update-check.json`) and compares against the
-//!    running binary version.
+//!    for 24 hours in `update-check.json` in the Vera data directory) and compares
+//!    against the running binary version.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -235,10 +235,20 @@ struct UpdateCache {
 }
 
 fn cache_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".vera").join("update-check.json"))
+    crate::state::vera_dir()
+        .ok()
+        .map(|dir| dir.join("update-check.json"))
+}
+
+/// Whether the "vera vX is available" hint should print: only on an
+/// interactive terminal, so agent sessions with piped stderr do not get a hint
+/// appended to every result.
+fn should_print_binary_hint(stderr_is_terminal: bool) -> bool {
+    stderr_is_terminal
 }
 
 fn check_binary_staleness() {
+    use std::io::IsTerminal;
     // Fork lineage guard (Aristoddle): a source-built fork version like
     // `0.12.15-aristoddle.2` must never be compared against upstream's release
     // feed — different lineage, and semver makes the fork permanently "behind",
@@ -251,6 +261,7 @@ fn check_binary_staleness() {
     let status = binary_version_status(false);
     if let Some(latest) = status.latest_version.as_deref()
         && status.update_available()
+        && should_print_binary_hint(std::io::stderr().is_terminal())
     {
         print_binary_nudge(latest, &status);
     }
@@ -732,6 +743,12 @@ mod tests {
         )
         .expect("cache written");
         path
+    }
+
+    #[test]
+    fn binary_hint_only_prints_on_a_terminal() {
+        assert!(should_print_binary_hint(true));
+        assert!(!should_print_binary_hint(false));
     }
 
     #[test]

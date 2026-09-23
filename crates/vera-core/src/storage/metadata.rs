@@ -126,7 +126,7 @@ pub struct LanguageHealthStat {
 /// back to a full scan with nothing failing.
 const SQL_CHUNKS_BY_SYMBOL_NAME: &str =
     "SELECT id, file_path, line_start, line_end, content, language,
-                        symbol_type, symbol_name
+                        symbol_type, symbol_name, part_index
                  FROM chunks
                  WHERE lower(symbol_name) = lower(?1)
                  ORDER BY file_path, line_start";
@@ -151,7 +151,7 @@ const SQL_FIND_TYPE_RELATIONS: &str = "SELECT file_path, line, owner, target, ki
                  WHERE lower(target) = lower(?1)
                  ORDER BY file_path, line, owner";
 
-const SQL_FIND_DEAD_SYMBOLS: &str = "SELECT c.symbol_name, c.file_path, c.line_start, c.symbol_type
+const SQL_FIND_DEAD_SYMBOLS: &str = "SELECT MIN(c.symbol_name), c.file_path, MIN(c.line_start), MIN(c.symbol_type)
                  FROM chunks c
                  WHERE c.symbol_name IS NOT NULL
                    AND c.symbol_type IN ('function', 'method')
@@ -160,7 +160,8 @@ const SQL_FIND_DEAD_SYMBOLS: &str = "SELECT c.symbol_name, c.file_path, c.line_s
                        SELECT 1 FROM [references] r
                        WHERE lower(r.callee) = lower(c.symbol_name)
                    )
-                 ORDER BY c.file_path, c.line_start";
+                 GROUP BY lower(c.symbol_name), c.file_path
+                 ORDER BY c.file_path, MIN(c.line_start)";
 
 /// Tables every complete index must contain. `open_existing` refuses
 /// half-written or truncated databases instead of serving empty results.
@@ -173,9 +174,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "type_relations",
 ];
 
-/// Stay below SQLite's lowest plausible host-parameter limit so a single
-/// `IN (...)` batch never fails on large file sets.
-const SQL_PARAMETER_BATCH: usize = 900;
+use crate::storage::{SQL_PARAMETER_BATCH, sql_placeholders};
 
 /// SQLite-backed metadata store for chunk attributes.
 pub struct MetadataStore {
@@ -262,7 +261,8 @@ impl MetadataStore {
                     content TEXT NOT NULL,
                     language TEXT NOT NULL,
                     symbol_type TEXT,
-                    symbol_name TEXT
+                    symbol_name TEXT,
+                    part_index INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS idx_chunks_file_path
                     ON chunks(file_path);
@@ -277,6 +277,17 @@ impl MetadataStore {
                     ON chunks(lower(symbol_name));",
             )
             .context("failed to create chunks table")?;
+
+        if !self.column_exists("chunks", "part_index")? {
+            self.conn
+                .execute_batch("ALTER TABLE chunks ADD COLUMN part_index INTEGER;")
+                .context("failed to add part_index column to chunks table")?;
+        }
+        self.conn
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_chunks_part_index ON chunks(part_index);",
+            )
+            .context("failed to create part_index index")?;
 
         // File-level content hashing for incremental indexing.
         self.conn
@@ -386,8 +397,8 @@ impl MetadataStore {
                 .conn
                 .prepare_cached(
                     "INSERT OR REPLACE INTO chunks
-                     (id, file_path, line_start, line_end, content, language, symbol_type, symbol_name)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                     (id, file_path, line_start, line_end, content, language, symbol_type, symbol_name, part_index)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )
                 .context("failed to prepare insert statement")?;
 
@@ -402,6 +413,7 @@ impl MetadataStore {
                     chunk.language.to_string(),
                     sym_type,
                     chunk.symbol_name,
+                    chunk.part_index,
                 ])
                 .with_context(|| format!("failed to insert chunk: {}", chunk.id))?;
             }
@@ -416,7 +428,7 @@ impl MetadataStore {
             .conn
             .prepare_cached(
                 "SELECT id, file_path, line_start, line_end, content, language,
-                        symbol_type, symbol_name
+                        symbol_type, symbol_name, part_index
                  FROM chunks WHERE id = ?1",
             )
             .context("failed to prepare select statement")?;
@@ -443,29 +455,33 @@ impl MetadataStore {
             return Ok(HashMap::new());
         }
 
-        let placeholders = std::iter::repeat_n("?", ids.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT id, file_path, line_start, line_end, content, language,
-                    symbol_type, symbol_name
-             FROM chunks WHERE id IN ({placeholders})"
-        );
-        let mut stmt = self
-            .conn
-            .prepare(&sql)
-            .context("failed to prepare batch chunk query")?;
+        let mut map = HashMap::with_capacity(ids.len());
+        for batch in ids.chunks(SQL_PARAMETER_BATCH) {
+            let placeholders = sql_placeholders(batch.len());
+            let sql = format!(
+                "SELECT id, file_path, line_start, line_end, content, language,
+                        symbol_type, symbol_name, part_index
+                 FROM chunks WHERE id IN ({placeholders})"
+            );
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .context("failed to prepare batch chunk query")?;
 
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(ids.iter()), |row| {
-                Ok(row_to_chunk(row))
-            })
-            .context("failed to query chunks by id batch")?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(batch.iter()), |row| {
+                    Ok(row_to_chunk(row))
+                })
+                .context("failed to query chunks by id batch")?;
 
-        let chunks: Vec<Chunk> = collect_rows(rows)?
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-        Ok(chunks.into_iter().map(|c| (c.id.clone(), c)).collect())
+            let chunks: Vec<Chunk> = collect_rows(rows)?
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
+            for chunk in chunks {
+                map.insert(chunk.id.clone(), chunk);
+            }
+        }
+        Ok(map)
     }
 
     /// Get all chunks for a given file path.
@@ -474,7 +490,7 @@ impl MetadataStore {
             .conn
             .prepare_cached(
                 "SELECT id, file_path, line_start, line_end, content, language,
-                        symbol_type, symbol_name
+                        symbol_type, symbol_name, part_index
                  FROM chunks WHERE file_path = ?1
                  ORDER BY line_start",
             )
@@ -497,9 +513,7 @@ impl MetadataStore {
     ) -> Result<HashMap<String, FileChunkSummary>> {
         let mut summaries = HashMap::with_capacity(file_paths.len());
         for batch in file_paths.chunks(SQL_PARAMETER_BATCH) {
-            let placeholders = std::iter::repeat_n("?", batch.len())
-                .collect::<Vec<_>>()
-                .join(",");
+            let placeholders = sql_placeholders(batch.len());
             let sql = format!(
                 "SELECT file_path, COUNT(*), MAX(line_end), MIN(language)
                  FROM chunks WHERE file_path IN ({placeholders})
@@ -532,9 +546,7 @@ impl MetadataStore {
     pub fn symbol_type_counts(&self, file_paths: &[String]) -> Result<Vec<(String, u64)>> {
         let mut totals: HashMap<String, u64> = HashMap::new();
         for batch in file_paths.chunks(SQL_PARAMETER_BATCH) {
-            let placeholders = std::iter::repeat_n("?", batch.len())
-                .collect::<Vec<_>>()
-                .join(",");
+            let placeholders = sql_placeholders(batch.len());
             let sql = format!(
                 "SELECT symbol_type, COUNT(*) FROM chunks
                  WHERE file_path IN ({placeholders}) AND symbol_type IS NOT NULL
@@ -579,7 +591,7 @@ impl MetadataStore {
             .conn
             .prepare_cached(
                 "SELECT id, file_path, line_start, line_end, content, language,
-                        symbol_type, symbol_name
+                        symbol_type, symbol_name, part_index
                  FROM chunks
                  WHERE symbol_name = ?1
                  ORDER BY file_path, line_start",
@@ -600,6 +612,99 @@ impl MetadataStore {
             .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))
             .context("failed to count chunks")?;
         Ok(count as u64)
+    }
+
+    /// Whether any chunk matches the given filters (cheap existence check for true-negative suppression).
+    ///
+    /// Used to distinguish a filtered query that legitimately matches zero chunks index-wide
+    /// (true negative, no diagnostic) from one that was truncated and then filtered to fewer than requested
+    /// (possible loss, diagnostic required). The check is performed in Rust using the same `SearchFilters`
+    /// matcher as the post-filter step so semantics stay identical, including `scope` and
+    /// `include_generated` which require `content` classification.
+    pub fn has_filter_matches(&self, filters: &crate::types::SearchFilters) -> Result<bool> {
+        if filters.is_empty() {
+            return Ok(false);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_path, language, symbol_type, content FROM chunks")
+            .context("failed to prepare filter match check")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .context("failed to query filter match check")?;
+        for row in rows {
+            let (file_path, lang_str, sym_str, content) =
+                row.context("failed to read filter match row")?;
+            let language = parse_language(&lang_str);
+            let symbol_type = sym_str.as_deref().map(parse_symbol_type);
+            // Use the full filter matcher so scope/include_generated are accounted for.
+            // A scope-filtered true negative must stay quiet, not incorrectly warn.
+            let probe = crate::types::SearchResult {
+                file_path,
+                line_start: 1,
+                line_end: 1,
+                content,
+                language,
+                score: 0.0,
+                symbol_name: None,
+                symbol_type,
+                part_index: None,
+            };
+            if filters.matches(&probe) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Count how many chunks match the given filters (0 for empty filters).
+    pub fn count_filter_matches(&self, filters: &crate::types::SearchFilters) -> Result<usize> {
+        if filters.is_empty() {
+            return Ok(0);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT file_path, language, symbol_type, content FROM chunks")
+            .context("failed to prepare filter match count")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .context("failed to query filter match count")?;
+        let mut count = 0usize;
+        for row in rows {
+            let (file_path, lang_str, sym_str, content) =
+                row.context("failed to read filter match row")?;
+            let language = parse_language(&lang_str);
+            let symbol_type = sym_str.as_deref().map(parse_symbol_type);
+            let probe = crate::types::SearchResult {
+                file_path,
+                line_start: 1,
+                line_end: 1,
+                content,
+                language,
+                score: 0.0,
+                symbol_name: None,
+                symbol_type,
+                part_index: None,
+            };
+            if filters.matches(&probe) {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     /// Delete all chunks associated with a file path.
@@ -1298,6 +1403,7 @@ fn row_to_chunk(row: &rusqlite::Row<'_>) -> Result<Chunk> {
     let language_str: String = row.get(5).context("missing language")?;
     let symbol_type_str: Option<String> = row.get(6).context("missing symbol_type")?;
     let symbol_name: Option<String> = row.get(7).context("missing symbol_name")?;
+    let part_index: Option<u32> = row.get::<_, Option<u32>>(8).unwrap_or(None);
 
     let language = parse_language(&language_str);
     let symbol_type = symbol_type_str.as_deref().map(parse_symbol_type);
@@ -1311,6 +1417,7 @@ fn row_to_chunk(row: &rusqlite::Row<'_>) -> Result<Chunk> {
         language,
         symbol_type,
         symbol_name,
+        part_index,
     })
 }
 
@@ -1409,6 +1516,7 @@ mod tests {
                 language: Language::Rust,
                 symbol_type: Some(SymbolType::Function),
                 symbol_name: Some("main".to_string()),
+                part_index: None,
             },
             Chunk {
                 id: "src/main.rs:1".to_string(),
@@ -1419,6 +1527,7 @@ mod tests {
                 language: Language::Rust,
                 symbol_type: Some(SymbolType::Struct),
                 symbol_name: Some("Config".to_string()),
+                part_index: None,
             },
             Chunk {
                 id: "src/lib.py:0".to_string(),
@@ -1429,6 +1538,7 @@ mod tests {
                 language: Language::Python,
                 symbol_type: Some(SymbolType::Function),
                 symbol_name: Some("hello".to_string()),
+                part_index: None,
             },
         ]
     }
@@ -2016,6 +2126,7 @@ mod tests {
                 language: Language::Rust,
                 symbol_type: None,
                 symbol_name: None,
+                part_index: None,
             })
             .collect();
         store.insert_chunks(&chunks).unwrap();
@@ -2026,6 +2137,89 @@ mod tests {
         assert!(summaries.values().all(|summary| summary.chunk_count == 1));
         // No chunk set a symbol type, so the totals are empty rather than wrong.
         assert!(store.symbol_type_counts(&files).unwrap().is_empty());
+    }
+
+    #[test]
+    fn hydration_batches_in_clauses_preserve_order_above_999_params() {
+        let store = MetadataStore::open_in_memory().unwrap();
+        let total = 2500;
+        let chunks: Vec<Chunk> = (0..total)
+            .map(|index| Chunk {
+                id: format!("id{index:04}"),
+                file_path: format!("f{index:04}.rs"),
+                line_start: 1,
+                line_end: 3,
+                content: String::new(),
+                language: Language::Rust,
+                symbol_type: None,
+                symbol_name: None,
+                part_index: None,
+            })
+            .collect();
+        store.insert_chunks(&chunks).unwrap();
+        let ids: Vec<String> = (0..total).map(|index| format!("id{index:04}")).collect();
+        let map = store.get_chunks_by_ids(&ids).unwrap();
+        assert_eq!(map.len(), total);
+        // Every id is present and maps to itself.
+        for id in &ids {
+            assert!(map.contains_key(id), "missing {id}");
+            assert_eq!(&map[id].id, id);
+        }
+        // Re-projecting in caller order must restore the requested order.
+        let reprojected: Vec<String> = ids.iter().map(|id| map[id].id.clone()).collect();
+        assert_eq!(reprojected, ids);
+        assert_eq!(reprojected[900], "id0900");
+        // 901 ids just over the 900 batch boundary.
+        let ids901: Vec<String> = (0..901).map(|index| format!("id{index:04}")).collect();
+        let map901 = store.get_chunks_by_ids(&ids901).unwrap();
+        assert_eq!(map901.len(), 901);
+        assert_eq!(map901["id0900"].id, "id0900");
+    }
+
+    #[test]
+    fn has_filter_matches_distinguishes_true_negatives() {
+        use crate::types::SearchFilters;
+        let store = MetadataStore::open_in_memory().unwrap();
+        store
+            .insert_chunks(&[
+                Chunk {
+                    id: "a:0".to_string(),
+                    file_path: "src/video/scaler00.ts".to_string(),
+                    line_start: 1,
+                    line_end: 3,
+                    content: String::new(),
+                    language: Language::TypeScript,
+                    symbol_type: Some(SymbolType::Function),
+                    symbol_name: Some("scale".to_string()),
+                    part_index: None,
+                },
+                Chunk {
+                    id: "b:0".to_string(),
+                    file_path: "src/audio/filter0000.ts".to_string(),
+                    line_start: 1,
+                    line_end: 3,
+                    content: String::new(),
+                    language: Language::TypeScript,
+                    symbol_type: Some(SymbolType::Function),
+                    symbol_name: Some("filter".to_string()),
+                    part_index: None,
+                },
+            ])
+            .unwrap();
+        let filters = SearchFilters {
+            path_glob: vec!["src/video/*".to_string()],
+            ..Default::default()
+        };
+        assert!(store.has_filter_matches(&filters).unwrap());
+        assert_eq!(store.count_filter_matches(&filters).unwrap(), 1);
+        let miss = SearchFilters {
+            path_glob: vec!["src/does-not-exist/*".to_string()],
+            ..Default::default()
+        };
+        assert!(!store.has_filter_matches(&miss).unwrap());
+        assert_eq!(store.count_filter_matches(&miss).unwrap(), 0);
+        let empty = SearchFilters::default();
+        assert!(!store.has_filter_matches(&empty).unwrap());
     }
 
     #[test]
@@ -2040,6 +2234,7 @@ mod tests {
             language: Language::Rust,
             symbol_type: None,
             symbol_name: None,
+            part_index: None,
         };
         let chunks = vec![
             chunk("a", "src/main.rs"),
@@ -2075,5 +2270,112 @@ mod tests {
         assert_eq!(parse_symbol_type("block"), SymbolType::Block);
         assert_eq!(parse_symbol_type("type_alias"), SymbolType::TypeAlias);
         assert_eq!(parse_language("rust"), Language::Rust);
+    }
+
+    #[test]
+    fn dead_code_dedup_key_is_symbol_and_file_across_parts() {
+        let store = MetadataStore::open_in_memory().unwrap();
+        // Two split parts of same symbol in same file should count as one dead symbol (grouped)
+        store
+            .insert_chunks(&[
+                Chunk {
+                    id: "src/huge.rs:0:1".to_string(),
+                    file_path: "src/huge.rs".to_string(),
+                    line_start: 1,
+                    line_end: 50,
+                    content: "fn huge() { part1 }".to_string(),
+                    language: Language::Rust,
+                    symbol_type: Some(SymbolType::Function),
+                    symbol_name: Some("huge".to_string()),
+                    part_index: Some(1),
+                },
+                Chunk {
+                    id: "src/huge.rs:0:2".to_string(),
+                    file_path: "src/huge.rs".to_string(),
+                    line_start: 51,
+                    line_end: 100,
+                    content: "fn huge() { part2 }".to_string(),
+                    language: Language::Rust,
+                    symbol_type: Some(SymbolType::Function),
+                    symbol_name: Some("huge".to_string()),
+                    part_index: Some(2),
+                },
+                // Same symbol name but different file should be separate
+                Chunk {
+                    id: "src/other.rs:0".to_string(),
+                    file_path: "src/other.rs".to_string(),
+                    line_start: 1,
+                    line_end: 10,
+                    content: "fn huge() {}".to_string(),
+                    language: Language::Rust,
+                    symbol_type: Some(SymbolType::Function),
+                    symbol_name: Some("huge".to_string()),
+                    part_index: None,
+                },
+            ])
+            .unwrap();
+        let dead = store.find_dead_symbols().unwrap();
+        // Two files with same symbol name -> two dead entries (grouped by file)
+        // But the two parts in src/huge.rs are deduped to one
+        let huge_entries: Vec<_> = dead.iter().filter(|d| d.symbol_name == "huge").collect();
+        assert_eq!(huge_entries.len(), 2);
+        assert!(huge_entries.iter().any(|d| d.file_path == "src/huge.rs"));
+        assert!(huge_entries.iter().any(|d| d.file_path == "src/other.rs"));
+    }
+
+    #[test]
+    fn legacy_index_without_part_column_upgrades_or_requires_reindex() {
+        // Legacy version "1" must not be considered current; current version is "2"
+        let legacy_store = {
+            let s = MetadataStore::open_in_memory().unwrap();
+            s.set_index_meta(crate::indexing::freshness::INDEX_FORMAT_VERSION_KEY, "1")
+                .unwrap();
+            s
+        };
+        assert!(!crate::indexing::freshness::index_format_is_current(
+            &legacy_store
+        ));
+        let current_store = {
+            let s = MetadataStore::open_in_memory().unwrap();
+            s.set_index_meta(
+                crate::indexing::freshness::INDEX_FORMAT_VERSION_KEY,
+                crate::indexing::freshness::INDEX_FORMAT_VERSION,
+            )
+            .unwrap();
+            s
+        };
+        assert!(crate::indexing::freshness::index_format_is_current(
+            &current_store
+        ));
+        // Missing version (pre-format-version DB) is also stale
+        let missing = MetadataStore::open_in_memory().unwrap();
+        assert!(!crate::indexing::freshness::index_format_is_current(
+            &missing
+        ));
+        // New store has part_index column after migration
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("metadata.db");
+        let store = MetadataStore::open(&db_path).unwrap();
+        // Insertion with part_index survives round-trip
+        store
+            .insert_chunks(&[Chunk {
+                id: "src/new.rs:0:1".to_string(),
+                file_path: "src/new.rs".to_string(),
+                line_start: 1,
+                line_end: 10,
+                content: "fn huge() {}".to_string(),
+                language: Language::Rust,
+                symbol_type: Some(SymbolType::Function),
+                symbol_name: Some("huge".to_string()),
+                part_index: Some(1),
+            }])
+            .unwrap();
+        let fetched = store
+            .get_chunk("src/new.rs:0:1")
+            .unwrap()
+            .expect("chunk should be present");
+        assert_eq!(fetched.symbol_name.as_deref(), Some("huge"));
+        assert_eq!(fetched.part_index, Some(1));
+        assert_eq!(fetched.display_name().as_deref(), Some("huge (part 1)"));
     }
 }

@@ -6,6 +6,7 @@ or-management-key.env
 /AGENTS.md
 /HANDOFF.md
 /V1-STATUS.md
+/evidence/
 response.md
 .junie/
 .bench/
@@ -28,4 +29,9 @@ crates/tree-sitter-astro/
 .dev/
 .tmp/
 skills-lock.json
+
+# Local benchmark result JSONs (screening and issue-evidence runs kept on the
+# machine that produced them; published results live in
+# benchmarks/agent-bench/results/ and benchmarks/results/ subdirectories)
+/benchmarks/results/*.json
 .output.txt
