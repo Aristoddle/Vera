@@ -172,12 +172,10 @@ impl EmbeddingProviderConfig {
             timeout: Duration::from_secs(30),
             max_retries: 3,
             retry_base: Duration::from_millis(500),
-            outage_budget: Duration::from_secs(
-                std::env::var("VERA_EMBED_MAX_OUTAGE_SECS")
-                    .ok()
-                    .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(if cfg!(test) { 0 } else { 3600 }),
-            ),
+            // Off by default: a query (`vera search`) must fall back to BM25 at
+            // once when the endpoint is down. Indexing opts in via
+            // `OpenAiProvider::set_outage_budget` (see `wrap_for_indexing`).
+            outage_budget: Duration::ZERO,
             outage_probe_max: Duration::from_secs(60),
             query_prefix,
             document_prefix,
@@ -423,6 +421,12 @@ pub struct OpenAiProvider {
 }
 
 impl OpenAiProvider {
+    /// Let this provider wait out an upstream outage for up to `budget`
+    /// (indexing only; queries keep the default of zero).
+    pub fn set_outage_budget(&mut self, budget: Duration) {
+        self.config.outage_budget = budget;
+    }
+
     /// Create a new provider from configuration.
     pub fn new(config: EmbeddingProviderConfig) -> Result<Self> {
         crate::init_tls();
@@ -523,10 +527,18 @@ impl OpenAiProvider {
             match self.send_request(&url, &body).await {
                 Ok(vectors) => return Ok(vectors),
                 Err(e) => {
-                    // A timed-out request may still be running behind a proxy,
-                    // so replaying it can create an abandoned-work queue.
-                    // Context-size errors are handled by embed_batch_resilient.
+                    // Timeouts are retried (Joe 2026-12-02: a cloud API fails now
+                    // and then). Trade-off: a timed-out request may still be running
+                    // behind a proxy; set VERA_EMBED_RETRY_TIMEOUTS=0 for a slow
+                    // self-hosted server. Context-size errors are handled by embed_batch_resilient.
                     if !is_retryable_error(&e) {
+                        return Err(e);
+                    }
+                    // I2: a query (no outage budget) is never held by a timeout:
+                    // it fails at the first timeout and the caller falls back to BM25.
+                    if matches!(e, EmbeddingError::TimeoutError { .. })
+                        && self.config.outage_budget.is_zero()
+                    {
                         return Err(e);
                     }
 
@@ -961,6 +973,13 @@ fn retry_limit_for_error(error: &EmbeddingError, configured_retries: u32) -> u32
 }
 
 fn is_retryable_error(error: &EmbeddingError) -> bool {
+    if matches!(error, EmbeddingError::TimeoutError { .. })
+        && std::env::var("VERA_EMBED_RETRY_TIMEOUTS").is_ok_and(|v| v.trim() == "0")
+    {
+        // Opt-out for slow self-hosted servers, where replaying a timed-out
+        // request stacks abandoned work in the server's queue.
+        return false;
+    }
     !matches!(error, EmbeddingError::AuthError { .. }) && !is_context_size_error(error)
 }
 
@@ -971,7 +990,9 @@ fn is_transient_error(error: &EmbeddingError) -> bool {
         | EmbeddingError::ConnectionError { .. }
         | EmbeddingError::RateLimitError { .. } => true,
         // 402: the provider balance is empty. Wait for a top-up like an outage.
-        EmbeddingError::ApiError { status, .. } => *status >= 500 || *status == 402,
+        EmbeddingError::ApiError { status, .. } => {
+            *status >= 500 || matches!(*status, 402 | 408 | 409 | 425)
+        }
         _ => false,
     }
 }
@@ -979,11 +1000,11 @@ fn is_transient_error(error: &EmbeddingError) -> bool {
 /// Spread a delay over 50%..100% of its value so parallel workers do not
 /// retry in lockstep.
 fn jittered(delay: Duration) -> Duration {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let frac = 0.5 + 0.5 * f64::from(nanos % 1000) / 1000.0;
+    use std::hash::{BuildHasher, Hasher};
+    // RandomState is seeded randomly per instance; SystemTime nanos are not
+    // usable here (microsecond resolution on macOS made the jitter constant).
+    let r = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    let frac = 0.5 + 0.5 * ((r % 10_000) as f64) / 10_000.0;
     delay.mul_f64(frac)
 }
 
@@ -1165,9 +1186,11 @@ async fn embed_batch_resilient<P: EmbeddingProvider>(
     provider: &P,
     items: Vec<EmbeddingBatchItem>,
     cancel: &CancellationToken,
-) -> Result<Vec<(usize, String, Vec<f32>)>, EmbeddingError> {
+) -> Result<(Vec<(usize, String, Vec<f32>)>, Vec<SkippedChunk>), EmbeddingError> {
     let mut pending = vec![items];
     let mut completed = Vec::new();
+    let mut rejected: Vec<SkippedChunk> = Vec::new();
+    let mut first_rejection: Option<EmbeddingError> = None;
 
     while let Some(batch) = pending.pop() {
         if cancel.is_cancelled() {
@@ -1212,10 +1235,11 @@ async fn embed_batch_resilient<P: EmbeddingProvider>(
                     }
                     let item = batch.into_iter().next().expect("single-item batch");
                     warn!(chunk_id = %item.chunk_id, error = %error, "embedding rejected for one chunk; skipping it");
-                    SKIPPED_CHUNKS.lock().unwrap().push(SkippedChunk {
+                    rejected.push(SkippedChunk {
                         chunk_id: item.chunk_id,
                         error: error.to_string(),
                     });
+                    first_rejection.get_or_insert(error);
                     continue;
                 };
 
@@ -1254,8 +1278,16 @@ async fn embed_batch_resilient<P: EmbeddingProvider>(
         }
     }
 
+    // A rejection is a per-input fault only if a sibling from this batch was
+    // accepted. If nothing was, the request itself is wrong (model id, path,
+    // payload): fail the batch instead of skipping everything.
+    if completed.is_empty() {
+        if let Some(error) = first_rejection {
+            return Err(error);
+        }
+    }
     completed.sort_by_key(|(original_index, _, _)| *original_index);
-    Ok(completed)
+    Ok((completed, rejected))
 }
 
 /// Embed all chunks using the given provider with concurrent batch processing.
@@ -1339,6 +1371,7 @@ where
 
     let mut all_results: Vec<(usize, String, Vec<f32>)> = Vec::with_capacity(total);
     let mut done_count: usize = 0;
+    let mut all_rejected: Vec<SkippedChunk> = Vec::new();
 
     for group_start in (0..batch_inputs.len()).step_by(max_concurrent) {
         let group_end = (group_start + max_concurrent).min(batch_inputs.len());
@@ -1360,13 +1393,38 @@ where
         for result in results {
             // Batch errors (real provider failures or Cancelled) win over a
             // pending cancellation so the caller sees the actual failure.
-            let batch_results = result?;
+            let (batch_results, batch_rejected) = result?;
             if cancel.is_cancelled() {
                 return Err(EmbeddingError::Cancelled);
             }
+            all_rejected.extend(batch_rejected);
             done_count += batch_results.len();
             all_results.extend(batch_results);
             on_progress(done_count, total);
+        }
+    }
+
+    // More than 1% of the chunks rejected means the setup is wrong, not the
+    // inputs: abort so nothing is published (the cache keeps finished batches).
+    let allowed = (total / 100).max(1);
+    if all_rejected.len() > allowed {
+        return Err(EmbeddingError::ApiError {
+            status: 400,
+            message: format!(
+                "{} of {} chunks were rejected by the embedding provider (limit {}): check the model id and endpoint; nothing was published",
+                all_rejected.len(),
+                total,
+                allowed
+            ),
+        });
+    }
+    if !all_rejected.is_empty() {
+        // Bounded: only the CLI drains this list; MCP and serve indexing never do.
+        let mut list = SKIPPED_CHUNKS.lock().unwrap();
+        list.extend(all_rejected);
+        let len = list.len();
+        if len > 10_000 {
+            list.drain(..len - 10_000);
         }
     }
 
@@ -2021,7 +2079,7 @@ mod tests {
         )
         .with_timeout(Duration::from_millis(50))
         .with_max_retries(3)
-        .with_resilience(Duration::from_millis(1), Duration::ZERO, Duration::from_millis(5));
+        .with_resilience(Duration::from_millis(1), Duration::from_millis(200), Duration::from_millis(5));
         let provider = OpenAiProvider::new(config).unwrap();
 
         let error = tokio::time::timeout(
@@ -2033,7 +2091,7 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(error, EmbeddingError::TimeoutError { .. }));
-        assert_eq!(request_count.load(Ordering::SeqCst), 4); // 1 + 3 retries
+        assert!(request_count.load(Ordering::SeqCst) >= 4); // 1 + 3 retries, then outage probes
         server.abort();
     }
 
@@ -2307,7 +2365,7 @@ mod tests {
     async fn timeout_then_429_then_500_are_survived() {
         let (url, count, h) =
             mock_embedding_server(|n| ["hang", "429", "500", "ok"].get(n).copied().unwrap_or("ok")).await;
-        let p = fast_provider(url, 5, Duration::ZERO);
+        let p = fast_provider(url, 5, Duration::from_secs(20));
         let out = p.embed_batch(&["a".to_string()]).await.unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(count.load(Ordering::SeqCst), 4);
@@ -2353,7 +2411,6 @@ mod tests {
 
     #[tokio::test]
     async fn permanently_failing_input_is_skipped_and_reported_the_rest_completes() {
-        let _ = take_skipped_chunks();
         let items: Vec<EmbeddingBatchItem> = (0..8)
             .map(|i| EmbeddingBatchItem {
                 original_index: i,
@@ -2361,14 +2418,75 @@ mod tests {
                 text: if i == 5 { "POISON".into() } else { format!("t{i}") },
             })
             .collect();
-        let out = embed_batch_resilient(&RejectsPoison, items, &CancellationToken::new())
+        let (out, rejected) = embed_batch_resilient(&RejectsPoison, items, &CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(out.len(), 7);
         assert!(out.iter().all(|(_, id, _)| id != "c5"));
-        let skipped = take_skipped_chunks();
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(skipped[0].chunk_id, "c5");
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].chunk_id, "c5");
+    }
+
+    /// Rejects every input with a 400 (a wrong model id looks like this).
+    struct RejectsAll;
+    impl EmbeddingProvider for RejectsAll {
+        async fn embed_batch(&self, _t: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+            Err(EmbeddingError::ApiError { status: 400, message: "not a valid model ID".into() })
+        }
+        fn expected_dim(&self) -> Option<usize> {
+            Some(2)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_where_every_input_is_rejected_errors_instead_of_skipping() {
+        let items: Vec<EmbeddingBatchItem> = (0..6)
+            .map(|i| EmbeddingBatchItem { original_index: i, chunk_id: format!("c{i}"), text: format!("t{i}") })
+            .collect();
+        let err = embed_batch_resilient(&RejectsAll, items, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EmbeddingError::ApiError { status: 400, .. }));
+    }
+
+    #[test]
+    fn jitter_actually_varies_and_stays_in_range() {
+        let base = Duration::from_millis(1000);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            let d = jittered(base);
+            assert!(d >= Duration::from_millis(500) && d <= base);
+            seen.insert(d.as_micros());
+        }
+        assert!(seen.len() > 50, "jitter is constant: {} distinct values", seen.len());
+    }
+
+    #[tokio::test]
+    async fn a_query_fails_at_the_first_timeout_without_replaying_it() {
+        let (url, count, h) = mock_embedding_server(|_| "hang").await;
+        let p = OpenAiProvider::new(
+            EmbeddingProviderConfig::new(url, "m".into(), "k".into())
+                .with_timeout(Duration::from_millis(100))
+                .with_max_retries(3),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let err = p.embed_batch(&["q".to_string()]).await.unwrap_err();
+        assert!(matches!(err, EmbeddingError::TimeoutError { .. }));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        h.abort();
+    }
+
+    #[tokio::test]
+    async fn queries_do_not_wait_out_an_outage_by_default() {
+        let cfg = EmbeddingProviderConfig::new("http://127.0.0.1:1".into(), "m".into(), "k".into())
+            .with_timeout(Duration::from_millis(200))
+            .with_max_retries(0);
+        let p = OpenAiProvider::new(cfg).unwrap();
+        let started = std::time::Instant::now();
+        assert!(p.embed_batch(&["q".to_string()]).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]
@@ -2410,7 +2528,6 @@ mod tests {
 
     #[tokio::test]
     async fn changed_response_schema_aborts_instead_of_skipping() {
-        let _ = take_skipped_chunks();
         struct Schema;
         impl EmbeddingProvider for Schema {
             async fn embed_batch(&self, _t: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
@@ -2421,6 +2538,5 @@ mod tests {
         let items = vec![EmbeddingBatchItem { original_index: 0, chunk_id: "c0".into(), text: "t".into() }];
         let err = embed_batch_resilient(&Schema, items, &CancellationToken::new()).await.unwrap_err();
         assert!(matches!(err, EmbeddingError::ResponseError { .. }));
-        assert!(take_skipped_chunks().is_empty());
     }
 }

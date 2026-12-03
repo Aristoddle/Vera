@@ -40,6 +40,10 @@ pub const EMBED_CACHE_DIR_ENV: &str = "VERA_EMBED_CACHE_DIR";
 pub struct PersistentEmbeddingCache {
     conn: Mutex<Connection>,
     path: PathBuf,
+    /// The one vector width this file holds (pinned by the first write). The
+    /// API provider does not declare a width, so this is what makes a
+    /// wrong-width vector from a misbehaving upstream unstorable.
+    width: Mutex<Option<usize>>,
 }
 
 impl PersistentEmbeddingCache {
@@ -62,6 +66,9 @@ impl PersistentEmbeddingCache {
                  used_at INTEGER NOT NULL DEFAULT 0
              ) WITHOUT ROWID;",
         )?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);",
+        )?;
         // Caches written before `used_at` existed: add it (idempotent).
         let has_used: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('vec') WHERE name='used_at'")?
@@ -69,10 +76,32 @@ impl PersistentEmbeddingCache {
         if !has_used {
             conn.execute_batch("ALTER TABLE vec ADD COLUMN used_at INTEGER NOT NULL DEFAULT 0;")?;
         }
+        let width: Option<i64> = conn
+            .query_row("SELECT v FROM meta WHERE k = 'width'", [], |r| r.get(0))
+            .ok();
         Ok(Self {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
+            width: Mutex::new(width.filter(|w| *w > 0).map(|w| w as usize)),
         })
+    }
+
+    /// The pinned vector width, when set.
+    pub fn pinned_width(&self) -> Option<usize> {
+        *self.width.lock().unwrap()
+    }
+
+    fn pin_width(&self, width: usize) -> Result<()> {
+        let mut w = self.width.lock().unwrap();
+        if w.is_none() {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO meta (k, v) VALUES ('width', ?1)",
+                params![width as i64],
+            )?;
+            *w = Some(width);
+        }
+        Ok(())
     }
 
     /// Path of the backing file.
@@ -147,7 +176,11 @@ impl PersistentEmbeddingCache {
                     rusqlite::Error::QueryReturnedNoRows => Ok(None),
                     other => Err(other),
                 })?;
-            out.push(row.and_then(|(dim, bytes)| decode(dim, &bytes)));
+            let pinned = self.pinned_width();
+            out.push(
+                row.and_then(|(dim, bytes)| decode(dim, &bytes))
+                    .filter(|v| pinned.is_none_or(|w| v.len() == w)),
+            );
         }
         Ok(out)
     }
@@ -165,6 +198,15 @@ impl PersistentEmbeddingCache {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// The most common non-zero vector width in a batch (ties: the wider).
+fn modal_width(vectors: &[Vec<f32>]) -> Option<usize> {
+    let mut counts: std::collections::BTreeMap<usize, usize> = Default::default();
+    for v in vectors.iter().filter(|v| !v.is_empty()) {
+        *counts.entry(v.len()).or_default() += 1;
+    }
+    counts.into_iter().max_by_key(|(w, c)| (*c, *w)).map(|(w, _)| w)
 }
 
 fn now_secs() -> i64 {
@@ -243,6 +285,17 @@ impl<P: EmbeddingProvider> PersistentCacheProvider<P> {
         })
     }
 
+    /// Wrap `inner` with an already-open cache.
+    pub fn with_cache(inner: P, model: impl Into<String>, cache: PersistentEmbeddingCache) -> Self {
+        Self {
+            inner,
+            cache: Some(cache),
+            model: model.into(),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
     /// Pass-through wrapper (cache disabled).
     pub fn disabled(inner: P) -> Self {
         Self {
@@ -277,6 +330,21 @@ impl<P: EmbeddingProvider> PersistentCacheProvider<P> {
         };
         if texts.is_empty() {
             return Ok(Vec::new());
+        }
+        // I3: learn the width once per (model, endpoint) from a probe call and
+        // persist it; every read and write is checked against it. A provider
+        // that declares a width needs no probe.
+        if cache.pinned_width().is_none() {
+            if let Some(dim) = self.inner.expected_dim() {
+                let _ = cache.pin_width(dim);
+            } else if let Ok(v) = self
+                .call_inner(&["vera embedding dimension probe".to_string()], cancel)
+                .await
+            {
+                if let Some(w) = v.first().filter(|v| is_persistable(v, v.len())).map(|v| v.len()) {
+                    let _ = cache.pin_width(w);
+                }
+            }
         }
         let prefix = self.inner.document_prefix_identity();
         let keys: Vec<[u8; 32]> = texts
@@ -322,10 +390,10 @@ impl<P: EmbeddingProvider> PersistentCacheProvider<P> {
         // Commit before returning: a later abort cannot lose paid-for vectors.
         // Width: the provider's declared dimension when known, else the first
         // fresh vector's. Anything else stays out of the cache.
-        let dim = self
-            .inner
-            .expected_dim()
-            .or_else(|| fresh.iter().map(|v| v.len()).find(|l| *l > 0))
+        let dim = cache
+            .pinned_width()
+            .or_else(|| self.inner.expected_dim())
+            .or_else(|| modal_width(&fresh))
             .unwrap_or(0);
         let rows: Vec<([u8; 32], &Vec<f32>)> = miss_idx
             .iter()
@@ -338,6 +406,11 @@ impl<P: EmbeddingProvider> PersistentCacheProvider<P> {
                 dropped = fresh.len() - rows.len(),
                 "malformed vectors from the embedding provider were not cached"
             );
+        }
+        if let Some(first) = rows.first() {
+            if let Err(error) = cache.pin_width(first.1.len()) {
+                warn!(%error, "embedding cache width pin failed; vectors not persisted");
+            }
         }
         if let Err(error) = cache.put_many(&rows) {
             warn!(%error, "embedding cache write failed; vectors not persisted");
@@ -431,7 +504,7 @@ pub fn cache_disabled(value: Option<&str>) -> bool {
 
 /// Resolve the cache file for `model` under `vera_home`, honouring the env
 /// overrides. `None` means the cache is disabled.
-pub fn resolve_cache_path(vera_home: &Path, model: &str) -> Option<PathBuf> {
+pub fn resolve_cache_path(vera_home: &Path, model: &str, endpoint: &str) -> Option<PathBuf> {
     if cache_disabled(std::env::var(EMBED_CACHE_ENV).ok().as_deref()) {
         return None;
     }
@@ -449,38 +522,52 @@ pub fn resolve_cache_path(vera_home: &Path, model: &str) -> Option<PathBuf> {
             }
         })
         .collect();
-    Some(dir.join(format!("{slug}.db")))
+    // One file per (model, endpoint): the file pins a single vector width, and
+    // the same model id behind another endpoint may differ in width or quantisation.
+    let ep = Sha256::digest(endpoint.trim().trim_end_matches('/').as_bytes());
+    let ep8: String = ep.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    Some(dir.join(format!("{slug}-{ep8}.db")))
 }
 
 /// Wrap the indexing provider. Only the remote API backend is cached (local
 /// backends cost nothing to recompute). Any failure to open the cache degrades
 /// to a pass-through with a warning; indexing never fails because of it.
 pub fn wrap_for_indexing(
-    provider: super::dynamic::DynamicProvider,
+    mut provider: super::dynamic::DynamicProvider,
     model_name: &str,
     backend: crate::config::InferenceBackend,
 ) -> PersistentCacheProvider<super::dynamic::DynamicProvider> {
     if !matches!(backend, crate::config::InferenceBackend::Api) {
         return PersistentCacheProvider::disabled(provider);
     }
+    // Indexing waits out an upstream outage (queries never do).
+    if let super::dynamic::DynamicProvider::Api(api) = &mut provider {
+        let secs = std::env::var("VERA_EMBED_MAX_OUTAGE_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(3600);
+        api.set_outage_budget(std::time::Duration::from_secs(secs));
+    }
+    let endpoint = std::env::var("EMBEDDING_MODEL_BASE_URL").unwrap_or_default();
     let path = crate::local_models::vera_home_dir()
         .ok()
-        .and_then(|home| resolve_cache_path(&home, model_name));
+        .and_then(|home| resolve_cache_path(&home, model_name, &endpoint));
     let Some(path) = path else {
         return PersistentCacheProvider::disabled(provider);
     };
-    // Open on a throwaway probe first so a failure leaves `provider` intact.
-    if let Err(error) = PersistentEmbeddingCache::open(&path) {
-        warn!(%error, "embedding cache unavailable; indexing without it");
-        return PersistentCacheProvider::disabled(provider);
-    }
     info!(path = %path.display(), "embedding cache enabled (resumable indexing)");
     // The key identity is model AND endpoint: the same model id behind another
     // endpoint (different host, quantisation, width) must not reuse vectors.
-    let endpoint = std::env::var("EMBEDDING_MODEL_BASE_URL").unwrap_or_default();
     let identity = format!("{model_name}@{}", endpoint.trim().trim_end_matches('/'));
-    PersistentCacheProvider::new(provider, identity, &path)
-        .unwrap_or_else(|_| unreachable!("cache opened a moment ago"))
+    // `provider` moves into `new`; if the second open fails (it just
+    // succeeded), nothing is left to fall back to, so keep the open result.
+    match PersistentEmbeddingCache::open(&path) {
+        Ok(cache) => PersistentCacheProvider::with_cache(provider, identity, cache),
+        Err(error) => {
+            warn!(%error, "embedding cache unavailable; indexing without it");
+            PersistentCacheProvider::disabled(provider)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -660,9 +747,9 @@ mod tests {
     #[test]
     fn env_off_disables_path() {
         // resolve_cache_path reads process env; only assert the pure slug rule.
-        let p = resolve_cache_path(Path::new("/h"), "qwen/qwen3-embedding-8b");
+        let p = resolve_cache_path(Path::new("/h"), "qwen/qwen3-embedding-8b", "http://x/v1");
         if let Some(p) = p {
-            assert!(p.ends_with("qwen_qwen3-embedding-8b.db"));
+            assert!(p.file_name().unwrap().to_string_lossy().starts_with("qwen_qwen3-embedding-8b-"));
         }
     }
 
@@ -714,7 +801,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, t)| {
-                    if n == 0 && i == 0 {
+                    if n == 1 && i == 0 {
                         Vec::new()
                     } else {
                         vec![t.len() as f32, 1.0, -2.5]
@@ -740,7 +827,7 @@ mod tests {
         assert_eq!(p.cache().unwrap().len().unwrap(), 1); // only the good vector stored
         let second = p.embed_batch(&texts).await.unwrap();
         assert_eq!(second[0], vec![2.0, 1.0, -2.5]); // re-fetched, not poisoned
-        assert_eq!(p.inner.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(p.inner.calls.load(Ordering::SeqCst), 3); // probe + batch + refetch
     }
 
     #[test]
@@ -810,5 +897,65 @@ mod tests {
         // the stale wide row was healed (replaced), not kept
         let healed = p.cache().unwrap().get_many(&[key]).unwrap();
         assert_eq!(healed[0], Some(vec![1.0, 2.0, 3.0]));
+    }
+
+    /// Declares no width (like the real API provider); one vector is 7-wide.
+    struct OddWidth {
+        calls: AtomicUsize,
+    }
+    impl EmbeddingProvider for OddWidth {
+        async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            // call 0 is the width probe; call 1 is the first real batch
+            Ok(texts
+                .iter()
+                .enumerate()
+                .map(|(i, _)| if n == 1 && i == 0 { vec![1.0; 7] } else { vec![1.0; 8] })
+                .collect())
+        }
+        fn expected_dim(&self) -> Option<usize> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_width_vector_from_a_width_less_provider_is_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("w.db");
+        let texts: Vec<String> = (0..8).map(|i| format!("t{i}")).collect();
+        let p = PersistentCacheProvider::new(OddWidth { calls: AtomicUsize::new(0) }, "m", &path)
+            .unwrap();
+        let first = p.embed_batch(&texts).await.unwrap();
+        assert_eq!(first[0].len(), 7); // returned once, never stored
+        assert_eq!(p.cache().unwrap().pinned_width(), Some(8));
+        assert_eq!(p.cache().unwrap().len().unwrap(), 7);
+        // second run: the bad row is a miss, re-fetched healthy
+        let second = p.embed_batch(&texts).await.unwrap();
+        assert!(second.iter().all(|v| v.len() == 8));
+        assert_eq!(p.inner.calls.load(Ordering::SeqCst), 3); // probe + batch + refetch
+    }
+
+    #[test]
+    fn modal_width_picks_the_majority() {
+        let v = vec![vec![1.0; 7], vec![1.0; 8], vec![1.0; 8]];
+        assert_eq!(modal_width(&v), Some(8));
+        assert_eq!(modal_width(&[vec![]]), None);
+    }
+
+    #[test]
+    fn rows_of_another_width_are_misses_once_a_width_is_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = PersistentEmbeddingCache::open(&dir.path().join("pin.db")).unwrap();
+        let k1 = content_key("m", "", "a");
+        let k2 = content_key("m", "", "b");
+        c.pin_width(8).unwrap();
+        c.put_many(&[(k1, &vec![1.0f32; 8]), (k2, &vec![1.0f32; 5])]).unwrap();
+        let got = c.get_many(&[k1, k2]).unwrap();
+        assert!(got[0].is_some());
+        assert!(got[1].is_none());
+        // the pin survives a reopen
+        drop(c);
+        let c = PersistentEmbeddingCache::open(&dir.path().join("pin.db")).unwrap();
+        assert_eq!(c.pinned_width(), Some(8));
     }
 }

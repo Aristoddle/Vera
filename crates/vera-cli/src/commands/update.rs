@@ -218,10 +218,10 @@ pub fn run(path: &str, json_output: bool, options: CommandOptions) -> anyhow::Re
             .collect();
         anyhow::bail!(
             "{} chunk(s) were skipped because the embedding provider rejected them: {}. \
-             The index was published without their vectors. Re-run `vera {}` to retry; cached vectors are reused.",
+             The index was published without their vectors. Run `vera {}` (a full index; `vera update` does not revisit a file it already recorded) to retry; cached vectors are reused.",
             skipped.len(),
             shown.join("; "),
-            "update"
+            "index"
         );
     }
 
