@@ -9,6 +9,11 @@
 
 mod provider;
 
+pub mod persistent_cache;
+pub use persistent_cache::{
+    PersistentCacheProvider, PersistentEmbeddingCache, resolve_cache_path, wrap_for_indexing,
+};
+
 pub(crate) use provider::embed_chunks_concurrent_with_progress_and_cancellation;
 pub use provider::{
     CachedEmbeddingProvider, EmbeddingError, EmbeddingProvider, EmbeddingProviderConfig,

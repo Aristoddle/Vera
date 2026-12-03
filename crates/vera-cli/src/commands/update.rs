@@ -57,6 +57,9 @@ pub fn run(path: &str, json_output: bool, options: CommandOptions) -> anyhow::Re
     let (provider, model_name) = rt.block_on(vera_core::embedding::create_dynamic_provider(
         &config, backend,
     ))?;
+    // Persist embedded vectors per batch (content-hash keyed) so an interrupted
+    // build resumes without re-buying vectors. VERA_EMBED_CACHE=0 disables.
+    let provider = vera_core::embedding::wrap_for_indexing(provider, &model_name, backend);
 
     // Check metadata mismatch. Read-only open: a missing database means
     // "no index yet", which the update itself will create.

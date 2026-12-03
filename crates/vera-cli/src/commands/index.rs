@@ -88,6 +88,9 @@ pub fn execute(
     let (provider, model_name) = rt.block_on(vera_core::embedding::create_dynamic_provider(
         &config, backend,
     ))?;
+    // Persist embedded vectors per batch (content-hash keyed) so an interrupted
+    // build resumes without re-buying vectors. VERA_EMBED_CACHE=0 disables.
+    let provider = vera_core::embedding::wrap_for_indexing(provider, &model_name, backend);
 
     // Show the progress display only for interactive, non-JSON runs. Mirrors
     // the same decision in `vera update` so both commands behave identically
