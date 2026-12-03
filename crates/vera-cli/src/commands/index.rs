@@ -43,6 +43,26 @@ pub fn run(
         print_human_summary(&summary, verbose);
     }
 
+    // A chunk the provider rejected permanently is skipped, not fatal. The
+    // index is published; report them and exit nonzero so nobody mistakes a
+    // partial vector index for a complete one. Rerun to retry (cached vectors
+    // are reused, so only the skipped chunks are embedded again).
+    let skipped = vera_core::embedding::take_skipped_chunks();
+    if !skipped.is_empty() {
+        let shown: Vec<String> = skipped
+            .iter()
+            .take(20)
+            .map(|s| format!("{} ({})", s.chunk_id, s.error))
+            .collect();
+        anyhow::bail!(
+            "{} chunk(s) were skipped because the embedding provider rejected them: {}. \
+             The index was published without their vectors. Re-run `vera {}` to retry; cached vectors are reused.",
+            skipped.len(),
+            shown.join("; "),
+            "index"
+        );
+    }
+
     Ok(())
 }
 

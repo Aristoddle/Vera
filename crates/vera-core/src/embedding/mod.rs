@@ -16,6 +16,7 @@ pub use persistent_cache::{
 
 pub(crate) use provider::embed_chunks_concurrent_with_progress_and_cancellation;
 pub use provider::{
+    SkippedChunk, take_skipped_chunks,
     CachedEmbeddingProvider, EmbeddingError, EmbeddingProvider, EmbeddingProviderConfig,
     OpenAiProvider, embed_chunks_concurrent,
 };

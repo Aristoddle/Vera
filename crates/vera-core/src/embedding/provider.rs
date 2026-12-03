@@ -132,6 +132,14 @@ pub struct EmbeddingProviderConfig {
     pub timeout: Duration,
     /// Maximum retries on transient errors.
     pub max_retries: u32,
+    /// Base delay of the exponential backoff between retries (jittered).
+    pub retry_base: Duration,
+    /// How long one batch may wait out an upstream outage (timeouts, connect
+    /// errors, 429, 5xx) after its retries are spent, probing with capped
+    /// backoff, before the error is returned. `VERA_EMBED_MAX_OUTAGE_SECS`.
+    pub outage_budget: Duration,
+    /// Cap on the sleep between outage probes.
+    pub outage_probe_max: Duration,
     /// Optional prefix prepended to query text for asymmetric embedding models.
     /// Read from `EMBEDDING_QUERY_PREFIX` env var.
     pub query_prefix: Option<String>,
@@ -163,6 +171,14 @@ impl EmbeddingProviderConfig {
             api_key,
             timeout: Duration::from_secs(30),
             max_retries: 3,
+            retry_base: Duration::from_millis(500),
+            outage_budget: Duration::from_secs(
+                std::env::var("VERA_EMBED_MAX_OUTAGE_SECS")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(if cfg!(test) { 0 } else { 3600 }),
+            ),
+            outage_probe_max: Duration::from_secs(60),
             query_prefix,
             document_prefix,
         }
@@ -233,6 +249,19 @@ impl EmbeddingProviderConfig {
     /// Set the request timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Set the retry backoff base and the outage-wait policy.
+    pub fn with_resilience(
+        mut self,
+        retry_base: Duration,
+        outage_budget: Duration,
+        outage_probe_max: Duration,
+    ) -> Self {
+        self.retry_base = retry_base;
+        self.outage_budget = outage_budget;
+        self.outage_probe_max = outage_probe_max;
         self
     }
 
@@ -416,6 +445,53 @@ impl OpenAiProvider {
     /// Rate limit errors (429) get extra retries with longer backoffs
     /// to respect API quotas while still completing the operation.
     async fn call_api(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        // A cloud API fails now and then (timeouts, shaky network, 429, 5xx).
+        // That must not corrupt a long build: once the per-batch retries are
+        // spent, keep probing with capped, jittered backoff until the outage
+        // budget runs out. Only then is the error returned (the persistent
+        // cache keeps every batch that completed).
+        let mut outage_since: Option<std::time::Instant> = None;
+        let mut probes: u32 = 0;
+        loop {
+            match self.call_api_attempts(texts).await {
+                Ok(v) => return Ok(v),
+                Err(e) if is_transient_error(&e) => {
+                    if matches!(e, EmbeddingError::ApiError { status: 402, .. })
+                        && outage_since.is_none()
+                    {
+                        tracing::error!(
+                            "embedding provider returned HTTP 402 (insufficient credit): \
+                             the run is paused and probing; top up the balance and it resumes"
+                        );
+                    }
+                    let since = *outage_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() >= self.config.outage_budget {
+                        return Err(e);
+                    }
+                    probes += 1;
+                    let delay = jittered(
+                        self.config
+                            .retry_base
+                            .saturating_mul(2u32.saturating_pow(probes.min(10)))
+                            .min(self.config.outage_probe_max),
+                    );
+                    warn!(
+                        probe = probes,
+                        delay_ms = delay.as_millis() as u64,
+                        error = %e,
+                        "embedding upstream unavailable; waiting and probing"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn call_api_attempts(
+        &self,
+        texts: &[String],
+    ) -> Result<Vec<Vec<f32>>, EmbeddingError> {
         let url = self.endpoint_url();
         let body = EmbeddingRequest {
             model: &self.config.model_id,
@@ -427,12 +503,14 @@ impl OpenAiProvider {
         loop {
             if retries > 0 {
                 let is_rate_limit = matches!(last_err, Some(EmbeddingError::RateLimitError { .. }));
-                let delay = if is_rate_limit {
-                    // Rate limit: wait 2-4s with exponential backoff.
-                    Duration::from_secs(2 + u64::from(retries.min(2)))
+                let base = self.config.retry_base;
+                let delay = jittered(if is_rate_limit {
+                    // Rate limit: longer, still exponential.
+                    base.saturating_mul(4)
+                        .saturating_mul(2u32.saturating_pow(retries.min(4) - 1))
                 } else {
-                    Duration::from_millis(500 * 2u64.pow(retries.min(5) - 1))
-                };
+                    base.saturating_mul(2u32.saturating_pow(retries.min(5) - 1))
+                });
                 debug!(
                     attempt = retries + 1,
                     delay_ms = delay.as_millis(),
@@ -535,10 +613,21 @@ impl OpenAiProvider {
             });
         }
 
-        let resp: EmbeddingResponse = response
-            .json()
+        let raw = response
+            .bytes()
             .await
-            .map_err(|error| response_read_error(error, "failed to parse embedding response"))?;
+            .map_err(|error| response_read_error(error, "failed to read embedding response"))?;
+        let resp: EmbeddingResponse = serde_json::from_slice(&raw).map_err(|error| {
+            // Schema drift: log the shape (never the vectors) so the fix is maintenance.
+            let head: String = String::from_utf8_lossy(&raw[..raw.len().min(300)])
+                .chars()
+                .map(|c| if c.is_ascii_digit() || c == '.' || c == '-' { '#' } else { c })
+                .collect();
+            tracing::error!(%error, response_head = %head, "unexpected embedding API response schema");
+            EmbeddingError::ResponseError {
+                message: format!("failed to parse embedding response: {error}"),
+            }
+        })?;
 
         // Sort by index to ensure correct ordering.
         let mut data = resp.data;
@@ -872,10 +961,45 @@ fn retry_limit_for_error(error: &EmbeddingError, configured_retries: u32) -> u32
 }
 
 fn is_retryable_error(error: &EmbeddingError) -> bool {
-    !matches!(
-        error,
-        EmbeddingError::AuthError { .. } | EmbeddingError::TimeoutError { .. }
-    ) && !is_context_size_error(error)
+    !matches!(error, EmbeddingError::AuthError { .. }) && !is_context_size_error(error)
+}
+
+/// Errors that say "the upstream is unwell right now", not "this input is bad".
+fn is_transient_error(error: &EmbeddingError) -> bool {
+    match error {
+        EmbeddingError::TimeoutError { .. }
+        | EmbeddingError::ConnectionError { .. }
+        | EmbeddingError::RateLimitError { .. } => true,
+        // 402: the provider balance is empty. Wait for a top-up like an outage.
+        EmbeddingError::ApiError { status, .. } => *status >= 500 || *status == 402,
+        _ => false,
+    }
+}
+
+/// Spread a delay over 50%..100% of its value so parallel workers do not
+/// retry in lockstep.
+fn jittered(delay: Duration) -> Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let frac = 0.5 + 0.5 * f64::from(nanos % 1000) / 1000.0;
+    delay.mul_f64(frac)
+}
+
+/// A chunk whose embedding failed permanently (the provider rejected that
+/// input); the build continues without its vector and reports it at the end.
+#[derive(Debug, Clone)]
+pub struct SkippedChunk {
+    pub chunk_id: String,
+    pub error: String,
+}
+
+static SKIPPED_CHUNKS: std::sync::Mutex<Vec<SkippedChunk>> = std::sync::Mutex::new(Vec::new());
+
+/// Drain the chunks skipped since the last call.
+pub fn take_skipped_chunks() -> Vec<SkippedChunk> {
+    std::mem::take(&mut *SKIPPED_CHUNKS.lock().unwrap())
 }
 
 #[derive(Clone)]
@@ -1068,7 +1192,31 @@ async fn embed_batch_resilient<P: EmbeddingProvider>(
             }
             Err(error) => {
                 let Some(info) = context_size_info(&error) else {
-                    return Err(error);
+                    // Auth, cancel and exhausted-outage errors end the run
+                    // (the cache keeps finished batches). A permanent per-input
+                    // rejection is isolated by bisection and skipped.
+                    // ResponseError is not skippable: a changed response schema
+                    // would skip every chunk. It aborts loudly instead.
+                    let permanent = matches!(
+                        error,
+                        EmbeddingError::ApiError { status, .. } if status < 500 && status != 402
+                    );
+                    if !permanent {
+                        return Err(error);
+                    }
+                    if batch.len() > 1 {
+                        let mid = batch.len() / 2;
+                        pending.push(batch[mid..].to_vec());
+                        pending.push(batch[..mid].to_vec());
+                        continue;
+                    }
+                    let item = batch.into_iter().next().expect("single-item batch");
+                    warn!(chunk_id = %item.chunk_id, error = %error, "embedding rejected for one chunk; skipping it");
+                    SKIPPED_CHUNKS.lock().unwrap().push(SkippedChunk {
+                        chunk_id: item.chunk_id,
+                        error: error.to_string(),
+                    });
+                    continue;
                 };
 
                 if batch.len() > 1 {
@@ -1828,7 +1976,7 @@ mod tests {
     }
 
     #[test]
-    fn timeouts_are_not_retried() {
+    fn timeouts_are_retried_and_transient() {
         let timeout = EmbeddingError::TimeoutError {
             message: "upstream may still be working".into(),
         };
@@ -1836,12 +1984,13 @@ mod tests {
             message: "connection refused".into(),
         };
 
-        assert!(!is_retryable_error(&timeout));
+        assert!(is_retryable_error(&timeout));
+        assert!(is_transient_error(&timeout));
         assert!(is_retryable_error(&connection));
     }
 
     #[tokio::test]
-    async fn delayed_rate_limit_body_is_a_non_retryable_timeout() {
+    async fn delayed_rate_limit_body_times_out_and_is_retried_then_errors() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let request_count = Arc::new(AtomicUsize::new(0));
@@ -1854,12 +2003,11 @@ mod tests {
                 tokio::spawn(async move {
                     let mut request = [0_u8; 2048];
                     let _ = stream.read(&mut request).await;
-                    stream
+                    let _ = stream
                         .write_all(
                             b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4\r\nConnection: close\r\n\r\n",
                         )
-                        .await
-                        .unwrap();
+                        .await;
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     let _ = stream.write_all(b"slow").await;
                 });
@@ -1872,19 +2020,20 @@ mod tests {
             "test-key".into(),
         )
         .with_timeout(Duration::from_millis(50))
-        .with_max_retries(3);
+        .with_max_retries(3)
+        .with_resilience(Duration::from_millis(1), Duration::ZERO, Duration::from_millis(5));
         let provider = OpenAiProvider::new(config).unwrap();
 
         let error = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(5),
             provider.embed_batch(&["input".to_string()]),
         )
         .await
-        .expect("a body timeout must not enter rate-limit backoff")
+        .expect("bounded retries")
         .unwrap_err();
 
         assert!(matches!(error, EmbeddingError::TimeoutError { .. }));
-        assert_eq!(request_count.load(Ordering::SeqCst), 1);
+        assert_eq!(request_count.load(Ordering::SeqCst), 4); // 1 + 3 retries
         server.abort();
     }
 
@@ -2098,5 +2247,180 @@ mod tests {
         assert_eq!(document_prefix_overhead(&provider), "Document: ".len());
         // A provider that takes the identity default reserves nothing.
         assert_eq!(document_prefix_overhead(&CancelThenSucceedProvider), 0);
+    }
+
+    /// Tiny HTTP mock: `behave(n)` decides request n (0-based):
+    /// "ok" | "429" | "500" | "400" | "hang" (sleep past the client timeout).
+    async fn mock_embedding_server(
+        behave: impl Fn(usize) -> &'static str + Send + Sync + 'static,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = count.clone();
+        let behave = Arc::new(behave);
+        let handle = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let n = c.fetch_add(1, Ordering::SeqCst);
+                let behave = behave.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 65536];
+                    let read = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..read]).to_string();
+                    let inputs = req.matches("\"input\"").count().max(1);
+                    let n_texts = req.split("\"input\":").nth(1).map(|t| t.matches("\",\"").count() + 1).unwrap_or(inputs);
+                    let resp: String = match behave(n) {
+                        "ok" => {
+                            let d: Vec<String> = (0..n_texts)
+                                .map(|i| format!("{{\"index\":{i},\"embedding\":[0.5,0.25]}}"))
+                                .collect();
+                            let body = format!("{{\"data\":[{}]}}", d.join(","));
+                            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                        }
+                        "429" => "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".into(),
+                        "500" => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\noops".into(),
+                        "400" => "HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad".into(),
+                        _ => {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            return;
+                        }
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{address}"), count, handle)
+    }
+
+    fn fast_provider(url: String, retries: u32, outage: Duration) -> OpenAiProvider {
+        OpenAiProvider::new(
+            EmbeddingProviderConfig::new(url, "m".into(), "k".into())
+                .with_timeout(Duration::from_millis(100))
+                .with_max_retries(retries)
+                .with_resilience(Duration::from_millis(1), outage, Duration::from_millis(20)),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn timeout_then_429_then_500_are_survived() {
+        let (url, count, h) =
+            mock_embedding_server(|n| ["hang", "429", "500", "ok"].get(n).copied().unwrap_or("ok")).await;
+        let p = fast_provider(url, 5, Duration::ZERO);
+        let out = p.embed_batch(&["a".to_string()]).await.unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(count.load(Ordering::SeqCst), 4);
+        h.abort();
+    }
+
+    #[tokio::test]
+    async fn long_outage_is_waited_out_not_fatal() {
+        // 12 consecutive 500s with only 1 retry: needs the outage-wait loop.
+        let (url, count, h) = mock_embedding_server(|n| if n < 12 { "500" } else { "ok" }).await;
+        let p = fast_provider(url, 1, Duration::from_secs(20));
+        let out = p.embed_batch(&["a".to_string()]).await.unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(count.load(Ordering::SeqCst) >= 13);
+        h.abort();
+    }
+
+    #[tokio::test]
+    async fn outage_beyond_budget_returns_the_error() {
+        let (url, _count, h) = mock_embedding_server(|_| "500").await;
+        let p = fast_provider(url, 1, Duration::from_millis(100));
+        let err = p.embed_batch(&["a".to_string()]).await.unwrap_err();
+        assert!(matches!(err, EmbeddingError::ApiError { status: 500, .. }));
+        h.abort();
+    }
+
+    /// Provider that permanently rejects any text containing POISON.
+    struct RejectsPoison;
+    impl EmbeddingProvider for RejectsPoison {
+        async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+            if texts.iter().any(|t| t.contains("POISON")) {
+                return Err(EmbeddingError::ApiError {
+                    status: 400,
+                    message: "rejected".into(),
+                });
+            }
+            Ok(texts.iter().map(|_| vec![1.0, 2.0]).collect())
+        }
+        fn expected_dim(&self) -> Option<usize> {
+            Some(2)
+        }
+    }
+
+    #[tokio::test]
+    async fn permanently_failing_input_is_skipped_and_reported_the_rest_completes() {
+        let _ = take_skipped_chunks();
+        let items: Vec<EmbeddingBatchItem> = (0..8)
+            .map(|i| EmbeddingBatchItem {
+                original_index: i,
+                chunk_id: format!("c{i}"),
+                text: if i == 5 { "POISON".into() } else { format!("t{i}") },
+            })
+            .collect();
+        let out = embed_batch_resilient(&RejectsPoison, items, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 7);
+        assert!(out.iter().all(|(_, id, _)| id != "c5"));
+        let skipped = take_skipped_chunks();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].chunk_id, "c5");
+    }
+
+    #[tokio::test]
+    async fn http_402_waits_for_a_top_up_and_is_never_skipped() {
+        let (url, count, h) = mock_embedding_server_status402().await;
+        let p = fast_provider(url, 1, Duration::from_secs(20));
+        let out = p.embed_batch(&["a".to_string()]).await.unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(count.load(Ordering::SeqCst) >= 4);
+        h.abort();
+        assert!(!is_transient_error(&EmbeddingError::ApiError { status: 400, message: "x".into() }));
+        assert!(is_transient_error(&EmbeddingError::ApiError { status: 402, message: "x".into() }));
+    }
+
+    async fn mock_embedding_server_status402() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = count.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let n = c.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 65536];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = if n < 3 {
+                        "HTTP/1.1 402 Payment Required\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".to_string()
+                    } else {
+                        let body = "{\"data\":[{\"index\":0,\"embedding\":[0.5]}]}";
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{address}"), count, handle)
+    }
+
+    #[tokio::test]
+    async fn changed_response_schema_aborts_instead_of_skipping() {
+        let _ = take_skipped_chunks();
+        struct Schema;
+        impl EmbeddingProvider for Schema {
+            async fn embed_batch(&self, _t: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+                Err(EmbeddingError::ResponseError { message: "schema".into() })
+            }
+            fn expected_dim(&self) -> Option<usize> { Some(2) }
+        }
+        let items = vec![EmbeddingBatchItem { original_index: 0, chunk_id: "c0".into(), text: "t".into() }];
+        let err = embed_batch_resilient(&Schema, items, &CancellationToken::new()).await.unwrap_err();
+        assert!(matches!(err, EmbeddingError::ResponseError { .. }));
+        assert!(take_skipped_chunks().is_empty());
     }
 }

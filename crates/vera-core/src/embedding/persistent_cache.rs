@@ -51,16 +51,24 @@ impl PersistentEmbeddingCache {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open embedding cache {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.busy_timeout(std::time::Duration::from_secs(30))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS vec (
                  key BLOB PRIMARY KEY,
                  dim INTEGER NOT NULL,
-                 data BLOB NOT NULL
+                 data BLOB NOT NULL,
+                 used_at INTEGER NOT NULL DEFAULT 0
              ) WITHOUT ROWID;",
         )?;
+        // Caches written before `used_at` existed: add it (idempotent).
+        let has_used: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('vec') WHERE name='used_at'")?
+            .exists([])?;
+        if !has_used {
+            conn.execute_batch("ALTER TABLE vec ADD COLUMN used_at INTEGER NOT NULL DEFAULT 0;")?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
@@ -70,6 +78,48 @@ impl PersistentEmbeddingCache {
     /// Path of the backing file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Size of the backing file in bytes (main file only; WAL is checkpointed on close).
+    pub fn size_bytes(&self) -> u64 {
+        std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Delete the oldest-written rows until the file is under `max_bytes`
+    /// (by row payload; SQLite reuses freed pages, so the file stops growing
+    /// rather than shrinking). Returns rows deleted.
+    pub fn prune_to(&self, max_bytes: u64) -> Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        let payload: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(LENGTH(data)+LENGTH(key)+16),0) FROM vec",
+            [],
+            |r| r.get(0),
+        )?;
+        if payload as u64 <= max_bytes {
+            return Ok(0);
+        }
+        let mut over = payload as u64 - max_bytes;
+        let mut victims: Vec<Vec<u8>> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT key, LENGTH(data)+LENGTH(key)+16 FROM vec ORDER BY used_at ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                if over == 0 {
+                    break;
+                }
+                let sz = r.get::<_, i64>(1)? as u64;
+                victims.push(r.get::<_, Vec<u8>>(0)?);
+                over = over.saturating_sub(sz);
+            }
+        }
+        let tx = conn.unchecked_transaction()?;
+        for k in &victims {
+            tx.execute("DELETE FROM vec WHERE key = ?1", params![k])?;
+        }
+        tx.commit()?;
+        Ok(victims.len() as u64)
     }
 
     /// Number of stored vectors.
@@ -107,15 +157,29 @@ impl PersistentEmbeddingCache {
         let tx = conn.transaction()?;
         {
             let mut stmt = tx
-                .prepare_cached("INSERT OR IGNORE INTO vec (key, dim, data) VALUES (?1, ?2, ?3)")?;
+                .prepare_cached("INSERT OR REPLACE INTO vec (key, dim, data, used_at) VALUES (?1, ?2, ?3, ?4)")?;
             for (key, vector) in items {
-                stmt.execute(params![&key[..], vector.len() as i64, encode(vector)])?;
+                stmt.execute(params![&key[..], vector.len() as i64, encode(vector), now_secs()])?;
             }
         }
         tx.commit()?;
         Ok(())
     }
 }
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Default size cap for one model's cache file (bytes), override with
+/// `VERA_EMBED_CACHE_MAX_BYTES`. Rows are stored at the provider's raw width
+/// on purpose: the index truncates to `max_stored_dim` (default 1024), and the
+/// raw vector lets a later width change re-use paid vectors without a re-buy.
+/// That costs about 4x the bytes the index keeps (17 KB per 4096-dim row).
+pub const DEFAULT_MAX_CACHE_BYTES: u64 = 24 * 1024 * 1024 * 1024;
 
 fn encode(vector: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vector.len() * 4);
@@ -126,16 +190,23 @@ fn encode(vector: &[f32]) -> Vec<u8> {
 }
 
 fn decode(dim: i64, bytes: &[u8]) -> Option<Vec<f32>> {
-    if dim < 0 || bytes.len() != dim as usize * 4 {
+    if dim <= 0 || bytes.len() != dim as usize * 4 {
         // A torn or foreign row is a miss, never a wrong vector.
         return None;
     }
-    Some(
-        bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect(),
-    )
+    let v: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    // A poisoned row (non-finite values) is a miss too.
+    if v.iter().all(|x| x.is_finite()) { Some(v) } else { None }
+}
+
+/// A vector is persistable only when it is non-empty, finite and as wide as
+/// `dim`. A malformed upstream HTTP 200 must cost one failed run, never be
+/// served from the cache on every later run.
+fn is_persistable(vector: &[f32], dim: usize) -> bool {
+    !vector.is_empty() && vector.len() == dim && vector.iter().all(|x| x.is_finite())
 }
 
 /// Cache key: hash of model identity, document-prefix identity and the exact
@@ -220,6 +291,14 @@ impl<P: EmbeddingProvider> PersistentCacheProvider<P> {
                 return self.call_inner(texts, cancel).await;
             }
         };
+        // A stored width that differs from the model's declared dimension is a miss.
+        if let Some(dim) = self.inner.expected_dim() {
+            for slot in found.iter_mut() {
+                if slot.as_ref().is_some_and(|v| v.len() != dim) {
+                    *slot = None;
+                }
+            }
+        }
         let miss_idx: Vec<usize> = (0..texts.len()).filter(|i| found[*i].is_none()).collect();
         self.hits
             .fetch_add((texts.len() - miss_idx.len()) as u64, Ordering::Relaxed);
@@ -241,11 +320,25 @@ impl<P: EmbeddingProvider> PersistentCacheProvider<P> {
             });
         }
         // Commit before returning: a later abort cannot lose paid-for vectors.
+        // Width: the provider's declared dimension when known, else the first
+        // fresh vector's. Anything else stays out of the cache.
+        let dim = self
+            .inner
+            .expected_dim()
+            .or_else(|| fresh.iter().map(|v| v.len()).find(|l| *l > 0))
+            .unwrap_or(0);
         let rows: Vec<([u8; 32], &Vec<f32>)> = miss_idx
             .iter()
             .zip(fresh.iter())
+            .filter(|(_, v)| is_persistable(v, dim))
             .map(|(i, v)| (keys[*i], v))
             .collect();
+        if rows.len() != fresh.len() {
+            warn!(
+                dropped = fresh.len() - rows.len(),
+                "malformed vectors from the embedding provider were not cached"
+            );
+        }
         if let Err(error) = cache.put_many(&rows) {
             warn!(%error, "embedding cache write failed; vectors not persisted");
         } else {
@@ -276,9 +369,17 @@ impl<P> Drop for PersistentCacheProvider<P> {
                 self.hits.load(Ordering::Relaxed),
                 self.misses.load(Ordering::Relaxed),
             );
+            let cap = std::env::var("VERA_EMBED_CACHE_MAX_BYTES")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(DEFAULT_MAX_CACHE_BYTES);
+            let pruned = cache.prune_to(cap).unwrap_or(0);
             info!(
                 hits,
                 misses,
+                pruned,
+                size_bytes = cache.size_bytes(),
+                cap_bytes = cap,
                 path = %cache.path().display(),
                 "embedding cache summary"
             );
@@ -320,15 +421,18 @@ impl<P: EmbeddingProvider> EmbeddingProvider for PersistentCacheProvider<P> {
     }
 }
 
+/// True when the `VERA_EMBED_CACHE` value switches the cache off.
+pub fn cache_disabled(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
 /// Resolve the cache file for `model` under `vera_home`, honouring the env
 /// overrides. `None` means the cache is disabled.
 pub fn resolve_cache_path(vera_home: &Path, model: &str) -> Option<PathBuf> {
-    if let Ok(v) = std::env::var(EMBED_CACHE_ENV)
-        && matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        )
-    {
+    if cache_disabled(std::env::var(EMBED_CACHE_ENV).ok().as_deref()) {
         return None;
     }
     let dir = match std::env::var(EMBED_CACHE_DIR_ENV) {
@@ -371,7 +475,11 @@ pub fn wrap_for_indexing(
         return PersistentCacheProvider::disabled(provider);
     }
     info!(path = %path.display(), "embedding cache enabled (resumable indexing)");
-    PersistentCacheProvider::new(provider, model_name, &path)
+    // The key identity is model AND endpoint: the same model id behind another
+    // endpoint (different host, quantisation, width) must not reuse vectors.
+    let endpoint = std::env::var("EMBEDDING_MODEL_BASE_URL").unwrap_or_default();
+    let identity = format!("{model_name}@{}", endpoint.trim().trim_end_matches('/'));
+    PersistentCacheProvider::new(provider, identity, &path)
         .unwrap_or_else(|_| unreachable!("cache opened a moment ago"))
 }
 
@@ -556,5 +664,151 @@ mod tests {
         if let Some(p) = p {
             assert!(p.ends_with("qwen_qwen3-embedding-8b.db"));
         }
+    }
+
+    #[test]
+    fn cache_disabled_parses_off_values_only() {
+        for v in ["0", "false", "OFF", " no "] {
+            assert!(cache_disabled(Some(v)), "{v}");
+        }
+        for v in ["1", "true", "", "yes"] {
+            assert!(!cache_disabled(Some(v)), "{v}");
+        }
+        assert!(!cache_disabled(None));
+    }
+
+    #[test]
+    fn decode_rejects_empty_and_non_finite() {
+        assert!(decode(0, &[]).is_none());
+        let nan = f32::NAN.to_le_bytes();
+        assert!(decode(1, &nan).is_none());
+        assert_eq!(decode(1, &1.5f32.to_le_bytes()), Some(vec![1.5]));
+    }
+
+    #[test]
+    fn persistable_requires_width_and_finite() {
+        assert!(is_persistable(&[1.0, 2.0], 2));
+        assert!(!is_persistable(&[], 2));
+        assert!(!is_persistable(&[1.0], 2));
+        assert!(!is_persistable(&[1.0, f32::INFINITY], 2));
+    }
+
+    #[test]
+    fn key_differs_by_endpoint_identity() {
+        let a = content_key("m@http://a", "", "t");
+        let b = content_key("m@http://b", "", "t");
+        assert_ne!(a, b);
+    }
+
+    /// Returns an empty vector once, healthy afterwards (F1 reproduction).
+    struct PoisonOnce {
+        calls: AtomicUsize,
+    }
+    impl EmbeddingProvider for PoisonOnce {
+        fn expected_dim(&self) -> Option<usize> {
+            None
+        }
+        async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(texts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    if n == 0 && i == 0 {
+                        Vec::new()
+                    } else {
+                        vec![t.len() as f32, 1.0, -2.5]
+                    }
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_vector_is_not_cached_and_heals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        let texts = vec!["aa".to_string(), "bbb".to_string()];
+        let p = PersistentCacheProvider::new(
+            PoisonOnce { calls: AtomicUsize::new(0) },
+            "m",
+            &path,
+        )
+        .unwrap();
+        let first = p.embed_batch(&texts).await.unwrap();
+        assert!(first[0].is_empty()); // passed through this once, never persisted
+        assert_eq!(p.cache().unwrap().len().unwrap(), 1); // only the good vector stored
+        let second = p.embed_batch(&texts).await.unwrap();
+        assert_eq!(second[0], vec![2.0, 1.0, -2.5]); // re-fetched, not poisoned
+        assert_eq!(p.inner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn non_api_backend_never_gets_a_cache() {
+        let cfg = crate::embedding::provider::EmbeddingProviderConfig::new(
+            "http://127.0.0.1:1/v1".into(),
+            "m".into(),
+            "k".into(),
+        );
+        let provider = crate::embedding::dynamic::DynamicProvider::Api(
+            crate::embedding::provider::OpenAiProvider::new(cfg).unwrap(),
+        );
+        let wrapped = wrap_for_indexing(provider, "m", crate::config::InferenceBackend::PotionCode);
+        assert!(wrapped.cache().is_none());
+    }
+
+    #[test]
+    fn prune_drops_oldest_and_reports_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = PersistentEmbeddingCache::open(&dir.path().join("p.db")).unwrap();
+        let v = vec![1.0f32; 64];
+        for i in 0..10u8 {
+            let k = content_key("m", "", &i.to_string());
+            c.put_many(&[(k, &v)]).unwrap();
+            c.conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE vec SET used_at = ?1 WHERE key = ?2", params![i as i64, &k[..]])
+                .unwrap();
+        }
+        let one = (64 * 4 + 32 + 16) as u64;
+        let deleted = c.prune_to(one * 4).unwrap();
+        assert_eq!(deleted, 6);
+        assert_eq!(c.len().unwrap(), 4);
+        // the newest four survive
+        assert!(c.get_many(&[content_key("m", "", "9")]).unwrap()[0].is_some());
+        assert!(c.get_many(&[content_key("m", "", "0")]).unwrap()[0].is_none());
+        assert!(c.size_bytes() > 0);
+    }
+
+    /// Declares width 3 but a stale row of width 5 exists under the same key.
+    struct Width3 {
+        calls: AtomicUsize,
+    }
+    impl EmbeddingProvider for Width3 {
+        async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(texts.iter().map(|_| vec![1.0, 2.0, 3.0]).collect())
+        }
+        fn expected_dim(&self) -> Option<usize> {
+            Some(3)
+        }
+    }
+
+    #[tokio::test]
+    async fn stored_width_not_matching_expected_dim_is_a_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("w.db");
+        let p = PersistentCacheProvider::new(Width3 { calls: AtomicUsize::new(0) }, "m", &path)
+            .unwrap();
+        let wide = vec![9.0f32; 5];
+        let key = content_key("m", "", "t");
+        p.cache().unwrap().put_many(&[(key, &wide)]).unwrap();
+        let out = p.embed_batch(&["t".to_string()]).await.unwrap();
+        assert_eq!(out[0], vec![1.0, 2.0, 3.0]);
+        assert_eq!(p.inner.calls.load(Ordering::SeqCst), 1);
+        // the stale wide row was healed (replaced), not kept
+        let healed = p.cache().unwrap().get_many(&[key]).unwrap();
+        assert_eq!(healed[0], Some(vec![1.0, 2.0, 3.0]));
     }
 }

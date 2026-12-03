@@ -35,11 +35,14 @@ class H(BaseHTTPRequestHandler):
     def log_message(s,*a):pass
 ThreadingHTTPServer(("127.0.0.1",int(sys.argv[1])),H).serve_forever()
 E
-export VERA_HOME=$W/home EMBEDDING_MODEL_BASE_URL=http://127.0.0.1:39211/v1 EMBEDDING_MODEL_ID=mock/model EMBEDDING_MODEL_API_KEY=x
+export VERA_EMBED_MAX_OUTAGE_SECS=3 VERA_HOME=$W/home EMBEDDING_MODEL_BASE_URL=http://127.0.0.1:39211/v1 EMBEDDING_MODEL_ID=mock/model EMBEDDING_MODEL_API_KEY=x
 rows(){ sqlite3 "$W/home/embed-cache/mock_model.db" 'select count(*) from vec' 2>/dev/null || echo 0; }
 run(){ rm -f "$W/count.txt"; python3 -I "$W/mock.py" 39211 "$1" "$W/count.txt" & SP=$!; sleep 0.7
   (cd "$W/repo"; "$V" index . --no-progress 2>&1 | tail -1 | cut -c1-160) || true
   echo "   mock: calls/vectors-served = $(cat "$W/count.txt" 2>/dev/null || echo '0 0')"; kill $SP; wait $SP 2>/dev/null || true; SP=""; }
-echo "run1 (upstream dies after 3 calls):"; run 3; echo "   cache rows after abort: $(rows); live index exists: $([ -d "$W/repo/.vera" ] && echo yes || echo no)"
-echo "run2 (healthy upstream, resume):";     run -1; echo "   cache rows: $(rows); live index exists: $([ -d "$W/repo/.vera" ] && echo yes || echo no)"
-echo "run3 (healthy, full rerun; expect 0 calls):"; run -1
+fail=0; check(){ [ "$2" = "$3" ] && echo "   ok: $1 = $3" || { echo "   FAIL: $1 = $2, expected $3"; fail=1; }; }
+served(){ awk '{print $2+0}' "$W/count.txt" 2>/dev/null || echo 0; }
+echo "run1 (upstream dies after 3 calls):"; run 3; check "vectors paid" "$(served)" 24; check "cache rows after abort" "$(rows)" 24; check "live index exists" "$([ -d "$W/repo/.vera" ] && echo yes || echo no)" no
+echo "run2 (healthy upstream, resume):";     run -1; check "vectors paid" "$(served)" 36; check "cache rows" "$(rows)" 60; check "live index exists" "$([ -d "$W/repo/.vera" ] && echo yes || echo no)" yes
+echo "run3 (healthy, full rerun; expect 0 calls):"; run -1; check "vectors paid" "$(served)" 0
+exit $fail
