@@ -88,6 +88,9 @@ pub fn execute(
     let (provider, model_name) = rt.block_on(vera_core::embedding::create_dynamic_provider(
         &config, backend,
     ))?;
+    // A full build pays for every vector before it publishes, so ride out
+    // provider rate limits (Retry-After, capped backoff, 30 min budget).
+    let provider = provider.with_indexing_retry_policy();
 
     // Show the progress display only for interactive, non-JSON runs. Mirrors
     // the same decision in `vera update` so both commands behave identically

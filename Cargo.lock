@@ -4126,7 +4126,7 @@ dependencies = [
 
 [[package]]
 name = "vera2"
-version = "0.12.16-aristoddle.2"
+version = "0.12.16-aristoddle.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -4148,7 +4148,7 @@ dependencies = [
 
 [[package]]
 name = "vera2-core"
-version = "0.12.16-aristoddle.2"
+version = "0.12.16-aristoddle.4"
 dependencies = [
  "anyhow",
  "cap-std",
@@ -4156,6 +4156,7 @@ dependencies = [
  "dirs",
  "flate2",
  "futures",
+ "httpdate",
  "ignore",
  "memmap2",
  "model2vec-rs",
@@ -4241,7 +4242,7 @@ dependencies = [
 
 [[package]]
 name = "vera2-mcp"
-version = "0.12.16-aristoddle.2"
+version = "0.12.16-aristoddle.4"
 dependencies = [
  "anyhow",
  "notify",
@@ -4256,7 +4257,7 @@ dependencies = [
 
 [[package]]
 name = "vera2-serve"
-version = "0.12.16-aristoddle.2"
+version = "0.12.16-aristoddle.4"
 dependencies = [
  "anyhow",
  "axum",

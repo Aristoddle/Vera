@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::chunk_text;
 use crate::local_models::CODERANK_QUERY_PREFIX;
@@ -138,6 +138,237 @@ pub struct EmbeddingProviderConfig {
     /// Optional prefix prepended to indexed passage text for asymmetric
     /// embedding models. Read from `EMBEDDING_DOCUMENT_PREFIX` env var.
     pub document_prefix: Option<String>,
+    /// How transient upstream failures (429, 5xx, dropped connections) are
+    /// retried. The default keeps the count-only policy so a query fails fast
+    /// and falls back to BM25; `vera index` / `vera update` opt into a
+    /// time-budgeted policy via [`RetryPolicy::indexing_from_env`].
+    pub retry_policy: RetryPolicy,
+    /// OpenRouter provider-routing preferences sent as the request's
+    /// `provider` field (for example `{"ignore":["Nebius"]}`). Read from
+    /// `VERA_OPENROUTER_PROVIDER_JSON`; must be a JSON object. `None` sends no
+    /// `provider` field, so other OpenAI-compatible servers see the same body
+    /// as before.
+    pub openrouter_provider: Option<serde_json::Value>,
+}
+
+/// Environment variable carrying OpenRouter provider preferences (a JSON
+/// object), added to every embedding request body as `provider`.
+pub const OPENROUTER_PROVIDER_ENV: &str = "VERA_OPENROUTER_PROVIDER_JSON";
+
+/// Retry policy for transient embedding API failures.
+///
+/// With `budget == 0` (the default) the legacy count-only policy applies:
+/// `max_retries` attempts (plus four for 429) with short fixed backoffs. That
+/// is the right shape for queries, which must fall back to BM25 quickly.
+///
+/// With `budget > 0` a transient failure (HTTP 429, 5xx, connection error,
+/// and client timeouts when `retry_timeouts` is set) is retried until the
+/// batch has spent `budget` wall-clock time since its first failure. Each wait
+/// honours the server's `Retry-After` (or `retry-after-ms`) when present and
+/// otherwise grows exponentially from `base_delay`, jittered, capped at
+/// `max_delay`. A long index build therefore survives a provider that rate
+/// limits for minutes instead of discarding all of its work after ~2.5 min.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Total time one batch may spend retrying transient failures.
+    pub budget: Duration,
+    /// First exponential backoff step.
+    pub base_delay: Duration,
+    /// Cap on one computed backoff (a server `Retry-After` may exceed it, but
+    /// never the remaining budget).
+    pub max_delay: Duration,
+    /// Retry client-side timeouts within the budget. A timed-out request may
+    /// still be running behind a proxy; disable for slow self-hosted servers.
+    pub retry_timeouts: bool,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            budget: Duration::ZERO,
+            base_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(60),
+            retry_timeouts: false,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Default total retry budget for indexing (30 minutes).
+    pub const DEFAULT_INDEXING_BUDGET: Duration = Duration::from_secs(30 * 60);
+
+    /// The indexing policy, tuned by environment variables:
+    ///
+    /// - `VERA_EMBED_RETRY_BUDGET_SECS` (default 1800; `0` restores the legacy
+    ///   count-only policy)
+    /// - `VERA_EMBED_RETRY_MAX_DELAY_SECS` (default 60)
+    /// - `VERA_EMBED_RETRY_BASE_MS` (default 1000)
+    /// - `VERA_EMBED_RETRY_TIMEOUTS` (default on; `0` disables)
+    ///
+    /// Unparseable values fall back to the default with a warning.
+    pub fn indexing_from_env() -> Self {
+        Self::indexing_from_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn indexing_from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        // A non-negative finite number, or the default (with a warning when
+        // the variable is set but unparseable).
+        let number = |key: &str, default: f64| -> f64 {
+            match lookup(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            {
+                None => default,
+                Some(v) => match v.parse::<f64>() {
+                    Ok(n) if n.is_finite() && n >= 0.0 => n,
+                    _ => {
+                        warn!(key, value = %v, "ignoring unparseable retry setting");
+                        default
+                    }
+                },
+            }
+        };
+        let defaults = Self::default();
+        let retry_timeouts = !lookup("VERA_EMBED_RETRY_TIMEOUTS")
+            .is_some_and(|v| matches!(v.trim(), "0" | "false" | "no" | "off"));
+        Self {
+            budget: Duration::from_secs_f64(number(
+                "VERA_EMBED_RETRY_BUDGET_SECS",
+                Self::DEFAULT_INDEXING_BUDGET.as_secs_f64(),
+            )),
+            base_delay: Duration::from_secs_f64(
+                number(
+                    "VERA_EMBED_RETRY_BASE_MS",
+                    defaults.base_delay.as_secs_f64() * 1000.0,
+                ) / 1000.0,
+            )
+            .max(Duration::from_millis(1)),
+            max_delay: Duration::from_secs_f64(number(
+                "VERA_EMBED_RETRY_MAX_DELAY_SECS",
+                defaults.max_delay.as_secs_f64(),
+            ))
+            .max(Duration::from_millis(1)),
+            retry_timeouts,
+        }
+    }
+
+    /// Whether this policy retries `error` against the time budget.
+    fn covers(&self, error: &EmbeddingError) -> bool {
+        if self.budget.is_zero() {
+            return false;
+        }
+        match error {
+            EmbeddingError::RateLimitError { .. } | EmbeddingError::ConnectionError { .. } => true,
+            EmbeddingError::ApiError { status, .. } => {
+                *status >= 500 || matches!(*status, 408 | 425)
+            }
+            EmbeddingError::TimeoutError { .. } => self.retry_timeouts,
+            _ => false,
+        }
+    }
+
+    /// Wait before retry number `attempt` (1-based): jittered exponential
+    /// backoff capped at `max_delay`, but never shorter than the server's
+    /// hint (`Retry-After`), which may exceed the cap. A short hint repeated
+    /// by a limiter that stays shut therefore still backs off instead of
+    /// hammering it every two seconds for the whole budget. Never longer than
+    /// `remaining`.
+    fn delay(&self, attempt: u32, retry_after: Option<Duration>, remaining: Duration) -> Duration {
+        let exp = self
+            .base_delay
+            .saturating_mul(2u32.saturating_pow(attempt.saturating_sub(1).min(20)))
+            .min(self.max_delay);
+        let backoff = jittered(exp);
+        let wait = match retry_after {
+            Some(hint) => hint.max(backoff),
+            None => backoff,
+        };
+
+        wait.min(remaining)
+    }
+}
+
+/// Spread a delay over 50%..100% of its value so parallel workers do not
+/// retry in lockstep.
+fn jittered(delay: Duration) -> Duration {
+    use std::hash::{BuildHasher, Hasher};
+    // RandomState is seeded randomly per instance (SystemTime nanos are only
+    // microsecond-resolution on macOS).
+    let r = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let frac = 0.5 + 0.5 * ((r % 10_000) as f64) / 10_000.0;
+    delay.mul_f64(frac)
+}
+
+/// Parse a server's retry hint: `retry-after-ms` (milliseconds), then
+/// `Retry-After` (delta-seconds or an HTTP-date), then an epoch-milliseconds
+/// `x-ratelimit-reset` (OpenRouter's own limiter). `None` when absent or
+/// unparseable.
+fn parse_retry_after(
+    headers: &reqwest::header::HeaderMap,
+    now: std::time::SystemTime,
+) -> Option<Duration> {
+    let get = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    if let Some(ms) = get("retry-after-ms").and_then(|v| v.parse::<f64>().ok())
+        && ms.is_finite()
+        && ms >= 0.0
+    {
+        return Some(Duration::from_secs_f64(ms / 1000.0));
+    }
+    if let Some(value) = get("retry-after") {
+        if let Ok(secs) = value.parse::<f64>() {
+            if secs.is_finite() && secs >= 0.0 {
+                return Some(Duration::from_secs_f64(secs));
+            }
+        } else if let Ok(when) = httpdate::parse_http_date(value) {
+            return Some(when.duration_since(now).unwrap_or(Duration::ZERO));
+        }
+    }
+    if let Some(reset_ms) = get("x-ratelimit-reset").and_then(|v| v.parse::<u64>().ok())
+        && reset_ms > 1_000_000_000_000
+    {
+        let when = std::time::UNIX_EPOCH + Duration::from_millis(reset_ms);
+        return Some(when.duration_since(now).unwrap_or(Duration::ZERO));
+    }
+    None
+}
+
+/// OpenRouter relays an upstream provider's 429 with the hint in the JSON
+/// body (`error.metadata.retry_after_seconds`) rather than a header.
+fn retry_after_from_body(text: &str) -> Option<Duration> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let metadata = value.get("error")?.get("metadata")?;
+    let secs = metadata
+        .get("retry_after_seconds")
+        .or_else(|| metadata.get("retry_after_seconds_raw"))?;
+    let secs = secs
+        .as_f64()
+        .or_else(|| secs.as_str().and_then(|s| s.trim().parse().ok()))?;
+    (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs))
+}
+
+/// Parse `VERA_OPENROUTER_PROVIDER_JSON`. A set-but-invalid value is an
+/// error, never silently ignored: the operator asked for routing they would
+/// not get.
+fn parse_openrouter_provider(raw: Option<String>) -> Result<Option<serde_json::Value>> {
+    let Some(raw) = raw.filter(|v| !v.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("{OPENROUTER_PROVIDER_ENV} is not valid JSON"))?;
+    if !value.is_object() {
+        anyhow::bail!(
+            "{OPENROUTER_PROVIDER_ENV} must be a JSON object such as {{\"ignore\":[\"Nebius\"]}}"
+        );
+    }
+    Ok(Some(value))
 }
 
 impl std::fmt::Debug for EmbeddingProviderConfig {
@@ -148,6 +379,8 @@ impl std::fmt::Debug for EmbeddingProviderConfig {
             .field("api_key", &"[REDACTED]")
             .field("timeout", &self.timeout)
             .field("max_retries", &self.max_retries)
+            .field("retry_policy", &self.retry_policy)
+            .field("openrouter_provider", &self.openrouter_provider)
             .finish()
     }
 }
@@ -165,6 +398,8 @@ impl EmbeddingProviderConfig {
             max_retries: 3,
             query_prefix,
             document_prefix,
+            retry_policy: RetryPolicy::default(),
+            openrouter_provider: None,
         }
     }
 
@@ -194,6 +429,8 @@ impl EmbeddingProviderConfig {
         let mut config = Self::new(base_url, model_id, api_key);
         config.query_prefix = query_prefix;
         config.document_prefix = document_prefix;
+        config.openrouter_provider =
+            parse_openrouter_provider(std::env::var(OPENROUTER_PROVIDER_ENV).ok())?;
         Ok(config)
     }
 
@@ -227,6 +464,8 @@ impl EmbeddingProviderConfig {
         let mut config = Self::new(base_url, model_id, api_key);
         config.query_prefix = query_prefix;
         config.document_prefix = document_prefix;
+        config.openrouter_provider =
+            parse_openrouter_provider(std::env::var(OPENROUTER_PROVIDER_ENV).ok())?;
         Ok(config)
     }
 
@@ -239,6 +478,18 @@ impl EmbeddingProviderConfig {
     /// Set the maximum retry count.
     pub fn with_max_retries(mut self, max_retries: u32) -> Self {
         self.max_retries = max_retries;
+        self
+    }
+
+    /// Set the transient-failure retry policy.
+    pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
+        self
+    }
+
+    /// Set OpenRouter provider preferences (sent as the `provider` field).
+    pub fn with_openrouter_provider(mut self, provider: Option<serde_json::Value>) -> Self {
+        self.openrouter_provider = provider;
         self
     }
 }
@@ -401,6 +652,9 @@ impl OpenAiProvider {
             .timeout(config.timeout)
             .build()
             .context("failed to create HTTP client")?;
+        if let Some(provider) = &config.openrouter_provider {
+            info!(%provider, "embedding requests carry OpenRouter provider preferences");
+        }
 
         Ok(Self { client, config })
     }
@@ -411,69 +665,140 @@ impl OpenAiProvider {
         format!("{base}/embeddings")
     }
 
+    /// Opt this provider into the time-budgeted indexing retry policy
+    /// ([`RetryPolicy::indexing_from_env`]). Queries keep the default.
+    pub fn enable_indexing_retry_policy(&mut self) {
+        self.config.retry_policy = RetryPolicy::indexing_from_env();
+        info!(policy = ?self.config.retry_policy, "embedding retry policy for indexing");
+    }
+
     /// Execute a single embedding API call with retry logic.
     ///
-    /// Rate limit errors (429) get extra retries with longer backoffs
-    /// to respect API quotas while still completing the operation.
+    /// Transient failures covered by the configured [`RetryPolicy`] are
+    /// retried against its time budget, honouring `Retry-After`. Everything
+    /// else follows the legacy count-only policy: rate limit errors (429) get
+    /// extra retries with short backoffs.
     async fn call_api(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
         let url = self.endpoint_url();
         let body = EmbeddingRequest {
             model: &self.config.model_id,
             input: texts,
+            provider: self.config.openrouter_provider.as_ref(),
         };
+        let policy = &self.config.retry_policy;
 
-        let mut last_err = None;
-        let mut retries = 0;
+        let mut retries: u32 = 0;
+        let mut budget_attempts: u32 = 0;
+        let mut first_failure: Option<std::time::Instant> = None;
         loop {
-            if retries > 0 {
-                let is_rate_limit = matches!(last_err, Some(EmbeddingError::RateLimitError { .. }));
-                let delay = if is_rate_limit {
-                    // Rate limit: wait 2-4s with exponential backoff.
-                    Duration::from_secs(2 + u64::from(retries.min(2)))
-                } else {
-                    Duration::from_millis(500 * 2u64.pow(retries.min(5) - 1))
-                };
-                debug!(
-                    attempt = retries + 1,
-                    delay_ms = delay.as_millis(),
-                    rate_limited = is_rate_limit,
-                    "retrying embedding API"
+            let (e, retry_after) = match self.send_request_with_hint(&url, &body).await {
+                Ok(vectors) => {
+                    if budget_attempts > 0 {
+                        info!(
+                            retries = budget_attempts,
+                            waited_s = first_failure.map(|t| t.elapsed().as_secs()).unwrap_or(0),
+                            "embedding API recovered after transient failures"
+                        );
+                    }
+                    return Ok(vectors);
+                }
+                Err(failure) => failure,
+            };
+
+            if policy.covers(&e) {
+                let since = *first_failure.get_or_insert_with(std::time::Instant::now);
+                let elapsed = since.elapsed();
+                if elapsed >= policy.budget {
+                    warn!(
+                        attempts = budget_attempts + 1,
+                        elapsed_s = elapsed.as_secs(),
+                        budget_s = policy.budget.as_secs(),
+                        error = %e,
+                        "embedding API retry budget exhausted"
+                    );
+                    return Err(e);
+                }
+                budget_attempts += 1;
+                let delay = policy.delay(budget_attempts, retry_after, policy.budget - elapsed);
+                warn!(
+                    attempt = budget_attempts,
+                    delay_ms = delay.as_millis() as u64,
+                    retry_after_ms = retry_after.map(|d| d.as_millis() as u64),
+                    elapsed_s = elapsed.as_secs(),
+                    budget_s = policy.budget.as_secs(),
+                    error = %e,
+                    "embedding API transient failure; backing off"
                 );
                 tokio::time::sleep(delay).await;
+                continue;
             }
 
-            match self.send_request(&url, &body).await {
-                Ok(vectors) => return Ok(vectors),
-                Err(e) => {
-                    // A timed-out request may still be running behind a proxy,
-                    // so replaying it can create an abandoned-work queue.
-                    // Context-size errors are handled by embed_batch_resilient.
-                    if !is_retryable_error(&e) {
-                        return Err(e);
-                    }
-
-                    let retry_limit = retry_limit_for_error(&e, self.config.max_retries);
-                    warn!(
-                        attempt = retries + 1,
-                        max = retry_limit + 1,
-                        error = %e,
-                        "embedding API call failed"
-                    );
-                    if retries >= retry_limit {
-                        return Err(e);
-                    }
-                    last_err = Some(e);
-                    retries += 1;
-                }
+            // Legacy count-only policy. A timed-out request may still be
+            // running behind a proxy, so replaying it can create an
+            // abandoned-work queue. Context-size errors are handled by
+            // embed_batch_resilient.
+            if !is_retryable_error(&e) {
+                return Err(e);
             }
+            let retry_limit = retry_limit_for_error(&e, self.config.max_retries);
+            warn!(
+                attempt = retries + 1,
+                max = retry_limit + 1,
+                error = %e,
+                "embedding API call failed"
+            );
+            if retries >= retry_limit {
+                return Err(e);
+            }
+            retries += 1;
+            let is_rate_limit = matches!(e, EmbeddingError::RateLimitError { .. });
+            let delay = if is_rate_limit {
+                // Rate limit: wait 2-4s. Unchanged on purpose: this is the
+                // query path, which must reach its BM25 fallback quickly.
+                Duration::from_secs(2 + u64::from(retries.min(2)))
+            } else {
+                Duration::from_millis(500 * 2u64.pow(retries.min(5) - 1))
+            };
+            debug!(
+                attempt = retries + 1,
+                delay_ms = delay.as_millis(),
+                rate_limited = is_rate_limit,
+                "retrying embedding API"
+            );
+            tokio::time::sleep(delay).await;
         }
     }
 
     /// Send a single HTTP request and parse the response.
+    #[cfg(test)]
     async fn send_request(
         &self,
         url: &str,
         body: &EmbeddingRequest<'_>,
+    ) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        self.send_request_with_hint(url, body)
+            .await
+            .map_err(|(error, _)| error)
+    }
+
+    /// Like `send_request`, but a failure also carries the server's retry
+    /// hint (`Retry-After` and friends) when the response had one.
+    async fn send_request_with_hint(
+        &self,
+        url: &str,
+        body: &EmbeddingRequest<'_>,
+    ) -> Result<Vec<Vec<f32>>, (EmbeddingError, Option<Duration>)> {
+        let mut retry_after = None;
+        self.send_request_inner(url, body, &mut retry_after)
+            .await
+            .map_err(|error| (error, retry_after))
+    }
+
+    async fn send_request_inner(
+        &self,
+        url: &str,
+        body: &EmbeddingRequest<'_>,
+        retry_after: &mut Option<Duration>,
     ) -> Result<Vec<Vec<f32>>, EmbeddingError> {
         let response = self
             .client
@@ -500,6 +825,9 @@ impl OpenAiProvider {
             })?;
 
         let status = response.status().as_u16();
+        if !response.status().is_success() {
+            *retry_after = parse_retry_after(response.headers(), std::time::SystemTime::now());
+        }
 
         if status == 401 || status == 403 {
             let text =
@@ -513,6 +841,9 @@ impl OpenAiProvider {
         if status == 429 {
             let text =
                 read_error_response_text(response, "failed to read rate limit response").await?;
+            if retry_after.is_none() {
+                *retry_after = retry_after_from_body(&text);
+            }
             return Err(EmbeddingError::RateLimitError {
                 message: sanitize_error_message(&text),
             });
@@ -1309,6 +1640,9 @@ fn sanitize_error_message(msg: &str) -> String {
 struct EmbeddingRequest<'a> {
     model: &'a str,
     input: &'a [String],
+    /// OpenRouter provider preferences; omitted when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<&'a serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1895,6 +2229,7 @@ mod tests {
         let body = EmbeddingRequest {
             model: &provider.config.model_id,
             input: &texts,
+            provider: None,
         };
 
         let error = provider
@@ -1913,6 +2248,7 @@ mod tests {
         let body = EmbeddingRequest {
             model: &provider.config.model_id,
             input: &texts,
+            provider: None,
         };
 
         let error = provider
@@ -2098,5 +2434,403 @@ mod tests {
         assert_eq!(document_prefix_overhead(&provider), "Document: ".len());
         // A provider that takes the identity default reserves nothing.
         assert_eq!(document_prefix_overhead(&CancelThenSucceedProvider), 0);
+    }
+
+    // ── Retry budget, Retry-After and OpenRouter provider passthrough ──
+
+    /// One scripted HTTP response per connection: (status line, extra
+    /// headers, body). Records each request body. After the script runs out,
+    /// the last entry repeats.
+    async fn scripted_server(
+        script: Vec<(&'static str, &'static str, String)>,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<String>>>,
+        Arc<Mutex<Vec<std::time::Instant>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let (server_bodies, server_times) = (bodies.clone(), times.clone());
+        let server = tokio::spawn(async move {
+            let mut n = 0usize;
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                server_times.lock().unwrap().push(std::time::Instant::now());
+                let (status, headers, body) = script[n.min(script.len() - 1)].clone();
+                n += 1;
+                let mut buf = Vec::new();
+                let mut chunk = [0_u8; 8192];
+                // Read headers, then Content-Length bytes of body.
+                loop {
+                    let read = stream.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            server_bodies.lock().unwrap().push(
+                                String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).to_string(),
+                            );
+                            break;
+                        }
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{address}"), bodies, times, server)
+    }
+
+    fn ok_body(n: usize) -> String {
+        let data: Vec<String> = (0..n)
+            .map(|i| format!(r#"{{"embedding":[0.5,0.25],"index":{i}}}"#))
+            .collect();
+        format!(r#"{{"data":[{}]}}"#, data.join(","))
+    }
+
+    fn fast_budget(budget_ms: u64) -> RetryPolicy {
+        RetryPolicy {
+            budget: Duration::from_millis(budget_ms),
+            base_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(20),
+            retry_timeouts: true,
+        }
+    }
+
+    #[test]
+    fn indexing_policy_defaults_and_env_overrides() {
+        let none = |_: &str| None::<String>;
+        let p = RetryPolicy::indexing_from_lookup(none);
+        assert_eq!(p.budget, Duration::from_secs(1800));
+        assert_eq!(p.max_delay, Duration::from_secs(60));
+        assert_eq!(p.base_delay, Duration::from_secs(1));
+        assert!(p.retry_timeouts);
+
+        let env = |k: &str| match k {
+            "VERA_EMBED_RETRY_BUDGET_SECS" => Some("120".to_string()),
+            "VERA_EMBED_RETRY_MAX_DELAY_SECS" => Some("15".to_string()),
+            "VERA_EMBED_RETRY_BASE_MS" => Some("250".to_string()),
+            "VERA_EMBED_RETRY_TIMEOUTS" => Some("0".to_string()),
+            _ => None,
+        };
+        let p = RetryPolicy::indexing_from_lookup(env);
+        assert_eq!(p.budget, Duration::from_secs(120));
+        assert_eq!(p.max_delay, Duration::from_secs(15));
+        assert_eq!(p.base_delay, Duration::from_millis(250));
+        assert!(!p.retry_timeouts);
+
+        // Garbage falls back to the default instead of disabling retries.
+        let bad = |k: &str| (k == "VERA_EMBED_RETRY_BUDGET_SECS").then(|| "soon".to_string());
+        assert_eq!(
+            RetryPolicy::indexing_from_lookup(bad).budget,
+            RetryPolicy::DEFAULT_INDEXING_BUDGET
+        );
+        // The query default stays count-only.
+        assert!(RetryPolicy::default().budget.is_zero());
+    }
+
+    #[test]
+    fn budget_policy_covers_429_5xx_connection_but_not_client_errors() {
+        let p = fast_budget(1000);
+        let rl = EmbeddingError::RateLimitError {
+            message: "x".into(),
+        };
+        let s503 = EmbeddingError::ApiError {
+            status: 503,
+            message: "x".into(),
+        };
+        let s400 = EmbeddingError::ApiError {
+            status: 400,
+            message: "x".into(),
+        };
+        let conn = EmbeddingError::ConnectionError {
+            message: "x".into(),
+        };
+        let auth = EmbeddingError::AuthError {
+            message: "x".into(),
+        };
+        let timeout = EmbeddingError::TimeoutError {
+            message: "x".into(),
+        };
+        assert!(p.covers(&rl) && p.covers(&s503) && p.covers(&conn) && p.covers(&timeout));
+        assert!(!p.covers(&s400) && !p.covers(&auth));
+        let no_timeouts = RetryPolicy {
+            retry_timeouts: false,
+            ..p.clone()
+        };
+        assert!(!no_timeouts.covers(&timeout));
+        // Zero budget (the query default) covers nothing: legacy path.
+        assert!(!RetryPolicy::default().covers(&rl));
+    }
+
+    #[test]
+    fn backoff_grows_exponentially_is_jittered_and_capped() {
+        let p = RetryPolicy {
+            budget: Duration::from_secs(3600),
+            base_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(60),
+            retry_timeouts: true,
+        };
+        let big = Duration::from_secs(3600);
+        for attempt in 1..=12u32 {
+            let ceiling = Duration::from_secs(1u64 << (attempt - 1).min(20)).min(p.max_delay);
+            let d = p.delay(attempt, None, big);
+            assert!(d <= ceiling, "attempt {attempt}: {d:?} > {ceiling:?}");
+            assert!(
+                d >= ceiling / 2,
+                "attempt {attempt}: {d:?} < half of {ceiling:?}"
+            );
+        }
+        // Retry-After wins over the computed backoff, even above the cap...
+        assert_eq!(
+            p.delay(1, Some(Duration::from_secs(90)), big),
+            Duration::from_secs(90)
+        );
+        // ...but never past the remaining budget.
+        assert_eq!(
+            p.delay(1, Some(Duration::from_secs(90)), Duration::from_secs(10)),
+            Duration::from_secs(10)
+        );
+        assert!(p.delay(30, None, Duration::from_secs(3)) <= Duration::from_secs(3));
+    }
+
+    #[test]
+    fn retry_after_parses_seconds_ms_http_date_and_epoch_reset() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let mut h = HeaderMap::new();
+        assert_eq!(parse_retry_after(&h, now), None);
+        h.insert("retry-after", HeaderValue::from_static("7"));
+        assert_eq!(parse_retry_after(&h, now), Some(Duration::from_secs(7)));
+        h.insert("retry-after-ms", HeaderValue::from_static("1500"));
+        assert_eq!(
+            parse_retry_after(&h, now),
+            Some(Duration::from_millis(1500))
+        );
+
+        let mut h = HeaderMap::new();
+        let date = httpdate::fmt_http_date(now + Duration::from_secs(42));
+        h.insert("retry-after", HeaderValue::from_str(&date).unwrap());
+        assert_eq!(parse_retry_after(&h, now), Some(Duration::from_secs(42)));
+        // A date in the past means "now".
+        let past = httpdate::fmt_http_date(now - Duration::from_secs(42));
+        h.insert("retry-after", HeaderValue::from_str(&past).unwrap());
+        assert_eq!(parse_retry_after(&h, now), Some(Duration::ZERO));
+
+        let mut h = HeaderMap::new();
+        h.insert("retry-after", HeaderValue::from_static("soon"));
+        assert_eq!(parse_retry_after(&h, now), None);
+        // OpenRouter's limiter: epoch milliseconds.
+        let reset = (1_800_000_000_000u64 + 3_000).to_string();
+        h.insert("x-ratelimit-reset", HeaderValue::from_str(&reset).unwrap());
+        assert_eq!(parse_retry_after(&h, now), Some(Duration::from_secs(3)));
+        // A small x-ratelimit-reset is some other provider's convention: ignored.
+        let mut h = HeaderMap::new();
+        h.insert("x-ratelimit-reset", HeaderValue::from_static("6"));
+        assert_eq!(parse_retry_after(&h, now), None);
+    }
+
+    #[test]
+    fn retry_after_is_read_from_an_openrouter_relayed_429_body() {
+        // Shape observed from OpenRouter relaying Nebius on 2026-12-09.
+        let body = r#"{"error":{"message":"HTTP 429: You exceeded your rate limits","code":429,"metadata":{"retry_after_seconds":2,"retry_after_seconds_raw":2}}}"#;
+        assert_eq!(retry_after_from_body(body), Some(Duration::from_secs(2)));
+        let raw_only = r#"{"error":{"metadata":{"retry_after_seconds_raw":"3.5"}}}"#;
+        assert_eq!(
+            retry_after_from_body(raw_only),
+            Some(Duration::from_millis(3500))
+        );
+        assert_eq!(
+            retry_after_from_body(r#"{"error":{"message":"busy"}}"#),
+            None
+        );
+        assert_eq!(retry_after_from_body("not json"), None);
+    }
+
+    #[test]
+    fn openrouter_provider_json_must_be_an_object() {
+        assert_eq!(parse_openrouter_provider(None).unwrap(), None);
+        assert_eq!(parse_openrouter_provider(Some("  ".into())).unwrap(), None);
+        let v = parse_openrouter_provider(Some(r#"{"ignore":["Nebius"]}"#.into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v["ignore"][0], "Nebius");
+        assert!(parse_openrouter_provider(Some("[1]".into())).is_err());
+        assert!(parse_openrouter_provider(Some("{not json".into())).is_err());
+    }
+
+    #[test]
+    fn request_body_carries_provider_only_when_set() {
+        let texts = ["a".to_string()];
+        let without = EmbeddingRequest {
+            model: "m",
+            input: &texts,
+            provider: None,
+        };
+        let json = serde_json::to_value(&without).unwrap();
+        assert!(json.get("provider").is_none(), "{json}");
+        let prefs = serde_json::json!({"ignore": ["Nebius"], "allow_fallbacks": true});
+        let with = EmbeddingRequest {
+            model: "m",
+            input: &texts,
+            provider: Some(&prefs),
+        };
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(json["provider"], prefs);
+        assert_eq!(json["model"], "m");
+    }
+
+    #[tokio::test]
+    async fn budgeted_retry_rides_out_more_429s_than_the_legacy_limit() {
+        // 12 rate limits then success: the legacy policy with max_retries=0
+        // allows only 4 extra 429 retries and would fail.
+        let mut script: Vec<(&'static str, &'static str, String)> = (0..12)
+            .map(|_| ("429 Too Many Requests", "", "{}".to_string()))
+            .collect();
+        script.push(("200 OK", "", ok_body(1)));
+        let (base, bodies, _times, server) = scripted_server(script).await;
+        let config = EmbeddingProviderConfig::new(base, "m".into(), "k".into())
+            .with_max_retries(0)
+            .with_retry_policy(fast_budget(5_000));
+        let provider = OpenAiProvider::new(config).unwrap();
+        let v = provider.embed_batch(&["x".to_string()]).await.unwrap();
+        assert_eq!(v, vec![vec![0.5, 0.25]]);
+        assert_eq!(bodies.lock().unwrap().len(), 13);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn budgeted_retry_retries_5xx_then_succeeds() {
+        let script = vec![
+            ("502 Bad Gateway", "", "{}".to_string()),
+            ("503 Service Unavailable", "", "{}".to_string()),
+            ("200 OK", "", ok_body(2)),
+        ];
+        let (base, bodies, _t, server) = scripted_server(script).await;
+        let config = EmbeddingProviderConfig::new(base, "m".into(), "k".into())
+            .with_max_retries(0)
+            .with_retry_policy(fast_budget(5_000));
+        let provider = OpenAiProvider::new(config).unwrap();
+        let v = provider
+            .embed_batch(&["x".to_string(), "y".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(bodies.lock().unwrap().len(), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn retry_after_header_is_honoured() {
+        let script = vec![
+            (
+                "429 Too Many Requests",
+                "Retry-After: 1\r\n",
+                "{}".to_string(),
+            ),
+            ("200 OK", "", ok_body(1)),
+        ];
+        let (base, _b, times, server) = scripted_server(script).await;
+        // Backoff alone would wait at most 20 ms.
+        let config = EmbeddingProviderConfig::new(base, "m".into(), "k".into())
+            .with_max_retries(0)
+            .with_retry_policy(fast_budget(10_000));
+        let provider = OpenAiProvider::new(config).unwrap();
+        provider.embed_batch(&["x".to_string()]).await.unwrap();
+        let t = times.lock().unwrap();
+        assert_eq!(t.len(), 2);
+        let gap = t[1] - t[0];
+        assert!(gap >= Duration::from_millis(950), "waited only {gap:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn budget_exhaustion_returns_the_last_error() {
+        let script = vec![(
+            "429 Too Many Requests",
+            "",
+            "{\"error\":\"busy\"}".to_string(),
+        )];
+        let (base, bodies, _t, server) = scripted_server(script).await;
+        let config = EmbeddingProviderConfig::new(base, "m".into(), "k".into())
+            .with_max_retries(0)
+            .with_retry_policy(fast_budget(300));
+        let provider = OpenAiProvider::new(config).unwrap();
+        let started = std::time::Instant::now();
+        let err = provider.embed_batch(&["x".to_string()]).await.unwrap_err();
+        let took = started.elapsed();
+        assert!(
+            matches!(err, EmbeddingError::RateLimitError { .. }),
+            "{err:?}"
+        );
+        assert!(
+            took >= Duration::from_millis(300),
+            "gave up early: {took:?}"
+        );
+        assert!(
+            took < Duration::from_secs(3),
+            "overran the budget: {took:?}"
+        );
+        assert!(bodies.lock().unwrap().len() > 5);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn budgeted_policy_does_not_retry_permanent_client_errors() {
+        let script = vec![
+            (
+                "400 Bad Request",
+                "",
+                "{\"error\":\"bad model\"}".to_string(),
+            ),
+            ("200 OK", "", ok_body(1)),
+        ];
+        let (base, bodies, _t, server) = scripted_server(script).await;
+        // max_retries=0 so the legacy path makes exactly one attempt.
+        let config = EmbeddingProviderConfig::new(base, "m".into(), "k".into())
+            .with_max_retries(0)
+            .with_retry_policy(fast_budget(5_000));
+        let provider = OpenAiProvider::new(config).unwrap();
+        let err = provider.embed_batch(&["x".to_string()]).await.unwrap_err();
+        assert!(
+            matches!(err, EmbeddingError::ApiError { status: 400, .. }),
+            "{err:?}"
+        );
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn provider_preferences_reach_the_wire() {
+        let script = vec![("200 OK", "", ok_body(1))];
+        let (base, bodies, _t, server) = scripted_server(script).await;
+        let prefs = serde_json::json!({"ignore": ["Nebius"]});
+        let config =
+            EmbeddingProviderConfig::new(base, "qwen/qwen3-embedding-8b".into(), "k".into())
+                .with_openrouter_provider(Some(prefs.clone()));
+        let provider = OpenAiProvider::new(config).unwrap();
+        provider.embed_batch(&["x".to_string()]).await.unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&bodies.lock().unwrap()[0]).unwrap();
+        assert_eq!(sent["provider"], prefs);
+        assert_eq!(sent["model"], "qwen/qwen3-embedding-8b");
+        server.abort();
     }
 }
