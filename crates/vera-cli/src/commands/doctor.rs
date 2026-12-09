@@ -28,7 +28,20 @@ struct DoctorReport {
     checks: Vec<DoctorCheck>,
 }
 
-pub fn run(json_output: bool, probe: bool) -> anyhow::Result<()> {
+/// Flags for `vera doctor`.
+#[derive(Debug, Clone, Default)]
+pub struct DoctorOptions {
+    /// Deeper read-only probe of local backend init (`--probe`).
+    pub probe: bool,
+    /// Run one search against the current index (`--probe-query`).
+    pub probe_query: Option<String>,
+    /// Skip the current-index check, for checking a setup before the first
+    /// `vera index` (`--skip-index`).
+    pub skip_index: bool,
+}
+
+pub fn run(json_output: bool, options: DoctorOptions) -> anyhow::Result<()> {
+    let probe = options.probe;
     let mut checks = Vec::new();
     let version = update_check::current_version().to_string();
 
@@ -169,15 +182,24 @@ pub fn run(json_output: bool, probe: bool) -> anyhow::Result<()> {
 
     let cwd = std::env::current_dir()?;
     let index_dir = vera_core::indexing::index_dir(&cwd);
-    checks.push(DoctorCheck {
-        name: "current-index",
-        status: if index_dir.exists() {
-            CheckStatus::Ok
+    let index_check = if options.skip_index {
+        skipped_check("current-index", "skipped by --skip-index")
+    } else {
+        current_index_check(&index_dir, now_unix_ms())
+    };
+    let index_ok = matches!(index_check.status, CheckStatus::Ok);
+    checks.push(index_check);
+
+    if let Some(query) = options.probe_query.as_deref() {
+        checks.push(if index_ok {
+            probe_query_check(&index_dir, query, backend)
         } else {
-            CheckStatus::Warn
-        },
-        detail: index_dir.display().to_string(),
-    });
+            skipped_check(
+                "probe-query",
+                "skipped because the current index is missing, uncertified, or unchecked",
+            )
+        });
+    }
 
     let verdict = check_verdict(&checks);
     let report = DoctorReport {
@@ -205,15 +227,155 @@ pub fn run(json_output: bool, probe: bool) -> anyhow::Result<()> {
     verdict
 }
 
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The current directory's index must exist and be certified.
+///
+/// A missing `.vera`, an unreadable metadata database, or metadata without
+/// `index_refreshed_at_unix_ms` (a build that never reached certification)
+/// all fail: a repo without a usable index cannot serve searches, and a
+/// doctor that reported it healthy is how a missing index went unnoticed.
+/// Use `--skip-index` to check a setup before the first `vera index`.
+fn current_index_check(index_dir: &std::path::Path, now_ms: u64) -> DoctorCheck {
+    let name = "current-index";
+    if !index_dir.exists() {
+        return DoctorCheck {
+            name,
+            status: CheckStatus::Fail,
+            detail: format!(
+                "no index at {}; run `vera index .` (or pass --skip-index before the first index)",
+                index_dir.display()
+            ),
+        };
+    }
+    match vera_core::indexing::read_index_certification(index_dir) {
+        Ok(Some(certification)) => {
+            let age_secs = now_ms.saturating_sub(certification.refreshed_at_unix_ms) / 1000;
+            let head = certification
+                .source_head
+                .as_deref()
+                .map_or_else(|| "none".to_string(), |sha| sha.chars().take(12).collect());
+            DoctorCheck {
+                name,
+                status: CheckStatus::Ok,
+                detail: format!(
+                    "{} (certified {} ago, source_head {head})",
+                    index_dir.display(),
+                    format_age(age_secs)
+                ),
+            }
+        }
+        Ok(None) => DoctorCheck {
+            name,
+            status: CheckStatus::Fail,
+            detail: format!(
+                "{} is uncertified (no index_refreshed_at_unix_ms; the build never finished); run `vera index .`",
+                index_dir.display()
+            ),
+        },
+        Err(err) => DoctorCheck {
+            name,
+            status: CheckStatus::Fail,
+            detail: format!("{} ({})", index_dir.display(), one_line_error(&err)),
+        },
+    }
+}
+
+fn format_age(secs: u64) -> String {
+    match secs {
+        s if s < 120 => format!("{s}s"),
+        s if s < 2 * 3600 => format!("{}m", s / 60),
+        s if s < 2 * 86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+/// `--probe-query`: run one real search against the current index with the
+/// effective backend and report the retrieval mode it ended in.
+fn probe_query_check(
+    index_dir: &std::path::Path,
+    query: &str,
+    backend: vera_core::config::InferenceBackend,
+) -> DoctorCheck {
+    let outcome =
+        (|| -> anyhow::Result<(usize, vera_core::retrieval::search_service::SearchTimings)> {
+            let mut config = state::load_runtime_config()?;
+            config.adjust_for_backend(backend);
+            let rt = tokio::runtime::Runtime::new()?;
+            let context = rt.block_on(vera_core::retrieval::search_service::SearchContext::new(
+                &config, backend,
+            ));
+            let (results, timings) = rt.block_on(context.search(
+                index_dir,
+                query,
+                None,
+                &config,
+                &vera_core::types::SearchFilters::default(),
+                config.retrieval.default_limit,
+            ))?;
+            Ok((results.len(), timings))
+        })();
+    probe_query_outcome_check(outcome)
+}
+
+/// Pure mapping of a probe search outcome to a check, so the verdict rules
+/// are testable without an index or a provider.
+fn probe_query_outcome_check(
+    outcome: anyhow::Result<(usize, vera_core::retrieval::search_service::SearchTimings)>,
+) -> DoctorCheck {
+    let name = "probe-query";
+    let (count, timings) = match outcome {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            return DoctorCheck {
+                name,
+                status: CheckStatus::Fail,
+                detail: format!("search failed: {}", one_line_error(&err)),
+            };
+        }
+    };
+    let Some(mode) = timings.retrieval_mode else {
+        return DoctorCheck {
+            name,
+            status: CheckStatus::Fail,
+            detail: format!("{count} results, but no retrieval mode was recorded"),
+        };
+    };
+    let reason = timings
+        .fallback_reason
+        .as_deref()
+        .map(|reason| format!(": {reason}"))
+        .unwrap_or_default();
+    let detail = format!("{count} results, retrieval_mode={mode}{reason}");
+    let status = if mode.is_degraded() {
+        CheckStatus::Fail
+    } else if count == 0 {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Ok
+    };
+    DoctorCheck {
+        name,
+        status,
+        detail,
+    }
+}
+
 /// The single source of the `overall_ok` field and the process exit code, so the
 /// two cannot disagree.
 ///
 /// Only `fail` checks count. Warnings and skips are excluded deliberately:
-/// `version-check` warns whenever GitHub cannot be reached, and `config-file`,
-/// `saved-backend` and `current-index` warn on a working install that has no
-/// stored config or no index in the current directory. Exiting non-zero on those
-/// would make `vera doctor` report failure on a healthy machine, which is worse
-/// for the `vera doctor && vera index .` case than always exiting 0.
+/// `version-check` warns whenever GitHub cannot be reached, and `config-file`
+/// and `saved-backend` warn on a working install that has no stored config.
+/// Exiting non-zero on those would make `vera doctor` report failure on a
+/// healthy machine. A missing or uncertified `current-index` is a `fail`, not
+/// a warning: run `vera doctor --skip-index` to check a setup before the first
+/// `vera index .`.
 fn check_verdict(checks: &[DoctorCheck]) -> anyhow::Result<()> {
     let failed = failed_check_names(checks);
     if failed.is_empty() {
@@ -875,6 +1037,126 @@ mod tests {
         let missing = dir.path().join("missing.json");
         let absent = saved_config_checks(Ok(state::StoredConfig::default()), &missing);
         assert!(matches!(absent[0].status, CheckStatus::Warn));
+    }
+
+    /// Verified on steambox 2026-12-09: doctor exited 0 with overall_ok=true
+    /// in a repo with no index. A missing index must fail the verdict.
+    #[test]
+    fn a_missing_index_fails_the_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = current_index_check(&dir.path().join(".vera"), 0);
+        assert_eq!(check.name, "current-index");
+        assert!(matches!(check.status, CheckStatus::Fail), "{check:?}");
+        assert!(check.detail.contains("no index at"), "{}", check.detail);
+        let err = check_verdict(std::slice::from_ref(&check))
+            .expect_err("a missing index must make doctor exit 1");
+        assert!(err.to_string().contains("current-index"));
+    }
+
+    /// Metadata without `index_refreshed_at_unix_ms` is a build that never
+    /// reached certification; it must not read as a healthy index.
+    #[test]
+    fn an_uncertified_index_fails_the_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = dir.path().join(".vera");
+        fs::create_dir_all(&index_dir).unwrap();
+        let store =
+            vera_core::storage::metadata::MetadataStore::open(&index_dir.join("metadata.db"))
+                .unwrap();
+        store.set_index_meta("model_name", "m").unwrap();
+        drop(store);
+
+        let check = current_index_check(&index_dir, 0);
+        assert!(matches!(check.status, CheckStatus::Fail), "{check:?}");
+        assert!(check.detail.contains("uncertified"), "{}", check.detail);
+        assert!(check_verdict(std::slice::from_ref(&check)).is_err());
+    }
+
+    /// An index directory without a metadata database is as unusable as a
+    /// missing one.
+    #[test]
+    fn an_index_without_metadata_fails_the_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = dir.path().join(".vera");
+        fs::create_dir_all(&index_dir).unwrap();
+        let check = current_index_check(&index_dir, 0);
+        assert!(matches!(check.status, CheckStatus::Fail), "{check:?}");
+    }
+
+    #[test]
+    fn a_certified_index_passes_and_reports_age_and_source_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = dir.path().join(".vera");
+        fs::create_dir_all(&index_dir).unwrap();
+        let store =
+            vera_core::storage::metadata::MetadataStore::open(&index_dir.join("metadata.db"))
+                .unwrap();
+        store
+            .set_index_meta("index_refreshed_at_unix_ms", "1000000")
+            .unwrap();
+        store
+            .set_index_meta(
+                vera_core::indexing::freshness::SOURCE_HEAD_KEY,
+                "0123456789abcdef0123456789abcdef01234567",
+            )
+            .unwrap();
+        drop(store);
+
+        let check = current_index_check(&index_dir, 1_000_000 + 3 * 3600 * 1000);
+        assert!(matches!(check.status, CheckStatus::Ok), "{check:?}");
+        assert!(
+            check.detail.contains("certified 3h ago"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("source_head 0123456789ab"),
+            "{}",
+            check.detail
+        );
+        assert!(check_verdict(std::slice::from_ref(&check)).is_ok());
+    }
+
+    #[test]
+    fn probe_query_fails_on_a_retrieval_fallback_or_error() {
+        use vera_core::retrieval::RetrievalMode;
+        use vera_core::retrieval::search_service::SearchTimings;
+
+        let degraded = probe_query_outcome_check(Ok((
+            3,
+            SearchTimings {
+                retrieval_mode: Some(RetrievalMode::Bm25Only),
+                fallback_reason: Some("model_mismatch: a vs b".to_string()),
+                ..Default::default()
+            },
+        )));
+        assert!(matches!(degraded.status, CheckStatus::Fail), "{degraded:?}");
+        assert_eq!(
+            degraded.detail,
+            "3 results, retrieval_mode=bm25_only: model_mismatch: a vs b"
+        );
+
+        let errored = probe_query_outcome_check(Err(anyhow::anyhow!("tantivy: no index")));
+        assert!(matches!(errored.status, CheckStatus::Fail));
+        assert!(errored.detail.contains("tantivy: no index"));
+
+        let healthy = probe_query_outcome_check(Ok((
+            5,
+            SearchTimings {
+                retrieval_mode: Some(RetrievalMode::HybridReranked),
+                ..Default::default()
+            },
+        )));
+        assert!(matches!(healthy.status, CheckStatus::Ok), "{healthy:?}");
+
+        let empty = probe_query_outcome_check(Ok((
+            0,
+            SearchTimings {
+                retrieval_mode: Some(RetrievalMode::Hybrid),
+                ..Default::default()
+            },
+        )));
+        assert!(matches!(empty.status, CheckStatus::Warn), "{empty:?}");
     }
 
     /// Reduced from the #211 repro: `VERA_LOCAL_EMBEDDING_DIM=notanumber`

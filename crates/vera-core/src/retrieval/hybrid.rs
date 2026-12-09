@@ -240,7 +240,67 @@ fn compute_bm25_candidates(query: &str, limit: usize) -> usize {
     limit.saturating_mul(3).max(limit + 20)
 }
 
-/// Per-stage timing data from hybrid search.
+/// Which retrieval legs actually produced a search's results.
+///
+/// Reported so callers can tell a healthy hybrid search apart from a silent
+/// degradation without parsing stderr (`vera search --json`, `--strict`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetrievalMode {
+    /// BM25 and vector results fused; no reranker ran.
+    Hybrid,
+    /// BM25 and vector results fused, then reranked by the cross-encoder.
+    HybridReranked,
+    /// Only BM25 contributed: no provider, an index/provider mismatch, or a
+    /// failed vector leg.
+    Bm25Only,
+    /// Only the vector leg contributed because BM25 failed.
+    VectorOnly,
+}
+
+impl RetrievalMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::HybridReranked => "hybrid_reranked",
+            Self::Bm25Only => "bm25_only",
+            Self::VectorOnly => "vector_only",
+        }
+    }
+
+    /// True when one retrieval leg was lost. `--strict` fails on these.
+    pub fn is_degraded(self) -> bool {
+        matches!(self, Self::Bm25Only | Self::VectorOnly)
+    }
+
+    /// Mode of a search assembled from several sub-searches (multi-query,
+    /// deep search): the most degraded leg wins, and the result counts as
+    /// reranked only if every sub-search was.
+    pub fn combine(self, other: Self) -> Self {
+        fn rank(mode: RetrievalMode) -> u8 {
+            match mode {
+                RetrievalMode::HybridReranked => 0,
+                RetrievalMode::Hybrid => 1,
+                RetrievalMode::VectorOnly => 2,
+                RetrievalMode::Bm25Only => 3,
+            }
+        }
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+impl std::fmt::Display for RetrievalMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Per-stage timing data from hybrid search, plus the retrieval mode the
+/// search ended in and why it fell back, when it did.
 #[derive(Debug, Default)]
 pub struct HybridTimings {
     pub embedding: Option<Duration>,
@@ -248,6 +308,10 @@ pub struct HybridTimings {
     pub vector: Option<Duration>,
     pub fusion: Option<Duration>,
     pub reranking: Option<Duration>,
+    /// `None` only for a default-constructed value; every completed search
+    /// sets it.
+    pub retrieval_mode: Option<RetrievalMode>,
+    pub fallback_reason: Option<String>,
 }
 
 /// Perform hybrid search combining BM25 and vector retrieval via RRF fusion.
@@ -470,6 +534,7 @@ async fn search_hybrid_inner(
                 query_params.vector_weight,
             );
             timings.fusion = Some(fusion_start.elapsed());
+            timings.retrieval_mode = Some(RetrievalMode::Hybrid);
             Ok((fused, timings))
         }
         (Ok(bm25), Err(vec_err)) => {
@@ -477,6 +542,8 @@ async fn search_hybrid_inner(
                 error = %vec_err,
                 "vector search failed, falling back to BM25-only results"
             );
+            timings.retrieval_mode = Some(RetrievalMode::Bm25Only);
+            timings.fallback_reason = Some(format!("vector_search_failed: {vec_err:#}"));
             let mut results = bm25;
             results.truncate(limit);
             Ok((results, timings))
@@ -486,6 +553,8 @@ async fn search_hybrid_inner(
                 error = %bm25_err,
                 "BM25 search failed, falling back to vector-only results"
             );
+            timings.retrieval_mode = Some(RetrievalMode::VectorOnly);
+            timings.fallback_reason = Some(format!("bm25_search_failed: {bm25_err:#}"));
             let mut results = vector;
             results.truncate(limit);
             Ok((results, timings))
@@ -711,6 +780,11 @@ async fn search_hybrid_reranked_inner(
                 "reranking complete"
             );
             reranked = merge_reranked_results(reranked, hybrid_results, rerank_limit, fetch_limit);
+            // Reranking a degraded single-leg pool does not restore hybrid
+            // retrieval, so only a fused pool is promoted.
+            if timings.retrieval_mode == Some(RetrievalMode::Hybrid) {
+                timings.retrieval_mode = Some(RetrievalMode::HybridReranked);
+            }
             Ok((reranked, timings))
         }
         Err(rerank_err) => {
@@ -719,6 +793,12 @@ async fn search_hybrid_reranked_inner(
                 error = %rerank_err,
                 "reranker unavailable, returning unreranked results"
             );
+            // Mode stays what retrieval produced (a lost reranker is not a
+            // lost retrieval leg, so `--strict` does not fail on it), but the
+            // reason is still reported.
+            if timings.fallback_reason.is_none() {
+                timings.fallback_reason = Some(format!("reranker_unavailable: {rerank_err:#}"));
+            }
             eprintln!(
                 "Warning: reranker unavailable ({rerank_err}), returning unreranked results."
             );

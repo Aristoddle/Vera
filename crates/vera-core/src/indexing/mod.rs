@@ -10,7 +10,9 @@ pub mod freshness;
 pub mod pipeline;
 pub mod update;
 
-pub use freshness::{IndexFreshness, detect_staleness};
+pub use freshness::{
+    IndexCertification, IndexFreshness, detect_staleness, read_index_certification,
+};
 pub use pipeline::{
     FileError, IndexProgress, IndexSummary, index_dir, index_repository,
     index_repository_with_progress,

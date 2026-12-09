@@ -8,15 +8,27 @@ use anyhow::Context;
 use clap::Args;
 use vera_core::presentation::{CompactResult, truncate_to_budget};
 
-/// Install the process interrupt handler and return a future for its first event.
+/// Install the process interrupt handlers and return a future for the first
+/// SIGINT or SIGTERM.
+///
+/// SIGTERM matters as much as SIGINT: supervisors (systemd, the vera-route
+/// indexer watchdog) send SIGTERM before SIGKILL. Without a handler the
+/// default action kills the process without unwinding, so the staging
+/// index's `Drop` never runs and `.vera.build` is left orphaned. With the
+/// handler, the signal cancels the operation and the guard removes it.
 #[cfg(unix)]
 pub fn wait_for_interrupt(
     runtime: &tokio::runtime::Handle,
 ) -> std::io::Result<impl std::future::Future<Output = ()> + Send + 'static> {
+    use tokio::signal::unix::{SignalKind, signal};
     let _guard = runtime.enter();
-    let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
     Ok(async move {
-        signal.recv().await;
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
     })
 }
 
@@ -388,6 +400,62 @@ pub fn output_results(
     }
 }
 
+/// `vera search --json --envelope`: one JSON object carrying the retrieval
+/// mode next to the results, so a caller can judge search health without
+/// parsing stderr. The results array is budgeted exactly like the bare
+/// `--json` array.
+pub fn output_results_envelope(
+    results: &[vera_core::types::SearchResult],
+    compact: bool,
+    budget: usize,
+    retrieval_mode: Option<vera_core::retrieval::RetrievalMode>,
+    fallback_reason: Option<&str>,
+) {
+    println!(
+        "{}",
+        results_envelope_json(results, compact, budget, retrieval_mode, fallback_reason)
+    );
+}
+
+fn results_envelope_json(
+    results: &[vera_core::types::SearchResult],
+    compact: bool,
+    budget: usize,
+    retrieval_mode: Option<vera_core::retrieval::RetrievalMode>,
+    fallback_reason: Option<&str>,
+) -> String {
+    use vera_core::parsing::signatures::extract_signature_for_path;
+
+    let compacted: Vec<String> = if compact {
+        results
+            .iter()
+            .map(|r| extract_signature_for_path(&r.content, r.language, &r.file_path))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let contents: Vec<&str> = results
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            if compact {
+                compacted[i].as_str()
+            } else {
+                r.content.as_str()
+            }
+        })
+        .collect();
+    let results_json = json_within_budget(results, &contents, budget);
+    let results_value: serde_json::Value =
+        serde_json::from_str(&results_json).unwrap_or(serde_json::Value::Array(Vec::new()));
+    serde_json::json!({
+        "retrieval_mode": retrieval_mode,
+        "fallback_reason": fallback_reason,
+        "results": results_value,
+    })
+    .to_string()
+}
+
 fn result_info_line(r: &vera_core::types::SearchResult) -> String {
     let mut info = format!("{}:{}-{}", r.file_path, r.line_start, r.line_end);
     if let (Some(stype), Some(name)) = (&r.symbol_type, &r.symbol_name) {
@@ -629,6 +697,78 @@ mod tests {
 
         // Without a budget the document is untouched.
         assert_eq!(json_within_budget(&results, &contents, 0), full);
+    }
+
+    #[test]
+    fn json_envelope_carries_mode_reason_and_budgeted_results() {
+        use vera_core::retrieval::RetrievalMode;
+        let results = two_results();
+
+        let healthy: serde_json::Value = serde_json::from_str(&results_envelope_json(
+            &results,
+            false,
+            0,
+            Some(RetrievalMode::HybridReranked),
+            None,
+        ))
+        .expect("envelope must parse");
+        assert_eq!(healthy["retrieval_mode"], "hybrid_reranked");
+        assert!(healthy["fallback_reason"].is_null());
+        assert_eq!(healthy["results"].as_array().map(Vec::len), Some(2));
+        assert_eq!(healthy["results"][0]["file_path"], "src/a.rs");
+
+        let degraded: serde_json::Value = serde_json::from_str(&results_envelope_json(
+            &results,
+            false,
+            300,
+            Some(RetrievalMode::Bm25Only),
+            Some("vector_search_failed: timeout"),
+        ))
+        .expect("budgeted envelope must parse");
+        assert_eq!(degraded["retrieval_mode"], "bm25_only");
+        assert_eq!(degraded["fallback_reason"], "vector_search_failed: timeout");
+        assert!(
+            degraded["results"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty() && a.len() < 2),
+            "the results array is budgeted like the bare --json array"
+        );
+
+        // No results is still a complete, judgeable document.
+        let empty: serde_json::Value = serde_json::from_str(&results_envelope_json(
+            &[],
+            false,
+            0,
+            Some(RetrievalMode::Bm25Only),
+            Some("embedding_provider_unavailable: x"),
+        ))
+        .unwrap();
+        assert_eq!(empty["results"], serde_json::json!([]));
+        assert_eq!(empty["retrieval_mode"], "bm25_only");
+    }
+
+    /// SIGTERM must resolve the interrupt future like SIGINT does: the
+    /// vera-route watchdog and systemd send SIGTERM before SIGKILL, and an
+    /// unhandled SIGTERM kills `vera index` without running the staging
+    /// guard's Drop, orphaning `.vera.build`.
+    #[cfg(unix)]
+    #[test]
+    fn sigterm_resolves_the_interrupt_future() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // Installing the handler first replaces the default SIGTERM action
+        // for this process, so the self-signal below cannot kill the test
+        // binary.
+        let signal = wait_for_interrupt(rt.handle()).unwrap();
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .expect("kill must run");
+        assert!(status.success());
+        rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), signal)
+                .await
+                .expect("SIGTERM must resolve the interrupt future");
+        });
     }
 
     #[test]

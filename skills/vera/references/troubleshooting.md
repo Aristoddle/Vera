@@ -47,9 +47,13 @@ Helpful commands:
 ```sh
 vera setup                        # re-download models + ORT (CPU)
 vera setup --onnx-jina-cuda       # re-download with CUDA ORT
-vera doctor                       # basic health check
+vera doctor                       # basic health check (fails on a missing/uncertified index)
+vera doctor --skip-index          # same, before the first `vera index .`
 vera doctor --probe               # deeper ONNX session check
+vera doctor --probe-query "auth"  # run one search; fails on a BM25/vector-only fallback
 vera doctor --json                # machine-readable diagnostics
+vera search "auth" --strict       # exit 1 if retrieval fell back to one leg
+vera search "auth" --json --envelope  # {retrieval_mode, fallback_reason, results}
 vera repair                       # re-fetch missing local assets without full setup
 vera backend                      # switch GPU/model backend without re-running setup
 ```

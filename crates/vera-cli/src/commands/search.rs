@@ -8,8 +8,23 @@ use vera_core::config::{InferenceBackend, VeraConfig};
 use vera_core::retrieval::search_service::{SearchContext, SearchTimings};
 use vera_core::types::{SearchFilters, SearchResult};
 
-use crate::helpers::{output_results, prepare_indexed_search, should_offer_auto_index};
+use crate::helpers::{
+    output_results, output_results_envelope, prepare_indexed_search, should_offer_auto_index,
+};
 use crate::state;
+
+/// How `vera search` prints results and judges the retrieval mode.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OutputOptions {
+    pub json: bool,
+    pub raw: bool,
+    pub timing: bool,
+    pub compact: bool,
+    /// Fail (exit 1) after printing when a retrieval leg was lost.
+    pub strict: bool,
+    /// With `json`, wrap results in an object carrying the retrieval mode.
+    pub envelope: bool,
+}
 
 /// Run the `vera search <query>` command.
 #[allow(clippy::too_many_arguments)]
@@ -18,14 +33,19 @@ pub fn run(
     intent: Option<&str>,
     limit: Option<usize>,
     filters: &vera_core::types::SearchFilters,
-    json_output: bool,
-    raw: bool,
-    timing: bool,
+    output: OutputOptions,
     deep: bool,
     git_scope: Option<vera_core::git_scope::GitScope>,
-    compact: bool,
     backend: InferenceBackend,
 ) -> anyhow::Result<()> {
+    let OutputOptions {
+        json: json_output,
+        raw,
+        timing,
+        compact,
+        strict,
+        envelope,
+    } = output;
     let mut config = state::load_runtime_config()?;
     config.adjust_for_backend(backend);
     let result_limit = limit.unwrap_or(config.retrieval.default_limit);
@@ -83,13 +103,23 @@ pub fn run(
         runner.execute_multi_query_search(&queries, intent)?
     };
 
-    output_results(
-        &results,
-        json_output,
-        raw,
-        compact,
-        config.retrieval.max_output_chars,
-    );
+    if json_output && envelope {
+        output_results_envelope(
+            &results,
+            compact,
+            config.retrieval.max_output_chars,
+            timings.retrieval_mode,
+            timings.fallback_reason.as_deref(),
+        );
+    } else {
+        output_results(
+            &results,
+            json_output,
+            raw,
+            compact,
+            config.retrieval.max_output_chars,
+        );
+    }
 
     if results.is_empty() && !json_output {
         print_path_glob_hint(&filters, &index_dir);
@@ -99,7 +129,45 @@ pub fn run(
         print_timings(&timings);
     }
 
-    Ok(())
+    // A degraded search is otherwise only visible as a tracing warning, which
+    // is off by default; say it once on stderr so it is never silent.
+    if let Some(line) = degraded_notice(&timings) {
+        eprintln!("{line}");
+    }
+
+    strict_verdict(strict, &timings)
+}
+
+/// One stderr line naming a lost retrieval leg, or `None` for a search that
+/// stayed hybrid.
+fn degraded_notice(timings: &SearchTimings) -> Option<String> {
+    let mode = timings.retrieval_mode?;
+    if !mode.is_degraded() {
+        return None;
+    }
+    Some(match timings.fallback_reason.as_deref() {
+        Some(reason) => format!("warning: retrieval_mode={mode}: {reason}"),
+        None => format!("warning: retrieval_mode={mode}"),
+    })
+}
+
+/// `--strict`: the search must have kept both retrieval legs. Checked after
+/// the results are printed so a caller still sees what was found.
+fn strict_verdict(strict: bool, timings: &SearchTimings) -> anyhow::Result<()> {
+    if !strict {
+        return Ok(());
+    }
+    match timings.retrieval_mode {
+        Some(mode) if mode.is_degraded() => bail!(
+            "strict search failed: retrieval_mode={mode} ({})",
+            timings
+                .fallback_reason
+                .as_deref()
+                .unwrap_or("no reason recorded")
+        ),
+        Some(_) => Ok(()),
+        None => bail!("strict search failed: no retrieval mode was recorded"),
+    }
 }
 
 struct SearchRunner<'a> {
@@ -180,6 +248,7 @@ impl SearchRunner<'_> {
 }
 
 fn merge_timings(target: &mut SearchTimings, incoming: &SearchTimings) {
+    target.merge_mode(incoming);
     add_duration(&mut target.embedding, incoming.embedding);
     add_duration(&mut target.bm25, incoming.bm25);
     add_duration(&mut target.vector, incoming.vector);
@@ -229,6 +298,9 @@ fn print_timings(timings: &SearchTimings) {
             None => "n/a".to_string(),
         }
     };
+    if let Some(mode) = timings.retrieval_mode {
+        let _ = writeln!(err, "[timing] retrieval_mode: {mode}");
+    }
     let stages: &[(&str, Option<Duration>)] = &[
         ("embedding", timings.embedding),
         ("bm25", timings.bm25),
@@ -242,5 +314,91 @@ fn print_timings(timings: &SearchTimings) {
         if duration.is_some() || *name == "total" {
             let _ = writeln!(err, "[timing] {name}: {}", fmt(*duration));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vera_core::retrieval::RetrievalMode;
+
+    fn timings(mode: Option<RetrievalMode>, reason: Option<&str>) -> SearchTimings {
+        SearchTimings {
+            retrieval_mode: mode,
+            fallback_reason: reason.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn strict_fails_on_every_lost_retrieval_leg() {
+        for mode in [RetrievalMode::Bm25Only, RetrievalMode::VectorOnly] {
+            let err = strict_verdict(true, &timings(Some(mode), Some("model_mismatch: a vs b")))
+                .expect_err("--strict must fail a degraded search");
+            let message = err.to_string();
+            assert!(message.contains(mode.as_str()), "{message}");
+            assert!(message.contains("model_mismatch: a vs b"), "{message}");
+        }
+    }
+
+    #[test]
+    fn strict_passes_hybrid_modes_even_with_a_lost_reranker() {
+        assert!(strict_verdict(true, &timings(Some(RetrievalMode::HybridReranked), None)).is_ok());
+        assert!(
+            strict_verdict(
+                true,
+                &timings(
+                    Some(RetrievalMode::Hybrid),
+                    Some("reranker_unavailable: 503")
+                )
+            )
+            .is_ok(),
+            "a lost reranker is not a lost retrieval leg"
+        );
+    }
+
+    #[test]
+    fn strict_fails_closed_when_no_mode_was_recorded() {
+        assert!(strict_verdict(true, &timings(None, None)).is_err());
+    }
+
+    #[test]
+    fn without_strict_a_degraded_search_still_exits_zero() {
+        assert!(strict_verdict(false, &timings(Some(RetrievalMode::Bm25Only), None)).is_ok());
+    }
+
+    #[test]
+    fn degraded_searches_are_announced_on_stderr() {
+        assert_eq!(
+            degraded_notice(&timings(
+                Some(RetrievalMode::Bm25Only),
+                Some("vector_search_failed: timeout")
+            ))
+            .as_deref(),
+            Some("warning: retrieval_mode=bm25_only: vector_search_failed: timeout")
+        );
+        assert_eq!(
+            degraded_notice(&timings(
+                Some(RetrievalMode::Hybrid),
+                Some("reranker_unavailable: 503")
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn multi_query_merge_keeps_the_worst_mode() {
+        let mut total = SearchTimings::default();
+        merge_timings(
+            &mut total,
+            &timings(Some(RetrievalMode::HybridReranked), None),
+        );
+        merge_timings(
+            &mut total,
+            &timings(Some(RetrievalMode::Bm25Only), Some("model_mismatch: x")),
+        );
+        assert_eq!(total.retrieval_mode, Some(RetrievalMode::Bm25Only));
+        assert_eq!(total.fallback_reason.as_deref(), Some("model_mismatch: x"));
+        assert!(strict_verdict(true, &total).is_err());
     }
 }

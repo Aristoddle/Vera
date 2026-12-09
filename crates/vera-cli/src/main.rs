@@ -145,9 +145,20 @@ fn main() {
             tracing::info!("uninstall command");
             commands::uninstall::run(cli.json)
         }
-        Commands::Doctor { probe } => {
+        Commands::Doctor {
+            probe,
+            probe_query,
+            skip_index,
+        } => {
             tracing::info!("doctor command");
-            commands::doctor::run(cli.json, probe)
+            commands::doctor::run(
+                cli.json,
+                commands::doctor::DoctorOptions {
+                    probe,
+                    probe_query,
+                    skip_index,
+                },
+            )
         }
         Commands::Repair { backend, api } => {
             tracing::info!("repair command");
@@ -188,6 +199,8 @@ fn main() {
             deep,
             git_scope,
             compact,
+            strict,
+            envelope,
             backend,
         } => {
             tracing::info!(queries = ?queries, deep, "searching");
@@ -196,12 +209,16 @@ fn main() {
                 intent.as_deref(),
                 limit,
                 &filters.to_filters(),
-                cli.json,
-                cli.raw,
-                cli.timing,
+                commands::search::OutputOptions {
+                    json: cli.json,
+                    raw: cli.raw,
+                    timing: cli.timing,
+                    compact,
+                    strict,
+                    envelope,
+                },
                 deep,
                 git_scope.resolve(),
-                compact,
                 backend.resolve(),
             )
         }
@@ -447,7 +464,11 @@ mod tests {
     fn cli_parses_doctor_command() {
         assert!(matches!(
             parse(&["vera", "doctor"]),
-            Commands::Doctor { probe: false }
+            Commands::Doctor {
+                probe: false,
+                probe_query: None,
+                skip_index: false,
+            }
         ));
     }
 
@@ -455,8 +476,52 @@ mod tests {
     fn cli_parses_doctor_probe_command() {
         assert!(matches!(
             parse(&["vera", "doctor", "--probe"]),
-            Commands::Doctor { probe: true }
+            Commands::Doctor { probe: true, .. }
         ));
+    }
+
+    #[test]
+    fn cli_parses_doctor_probe_query_and_skip_index() {
+        match parse(&[
+            "vera",
+            "doctor",
+            "--probe-query",
+            "config loading",
+            "--skip-index",
+        ]) {
+            Commands::Doctor {
+                probe,
+                probe_query,
+                skip_index,
+            } => {
+                assert!(!probe);
+                assert_eq!(probe_query.as_deref(), Some("config loading"));
+                assert!(skip_index);
+            }
+            _ => panic!("expected Doctor command"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_search_strict_and_envelope() {
+        match parse(&["vera", "search", "find auth", "--strict", "--envelope"]) {
+            Commands::Search {
+                strict, envelope, ..
+            } => {
+                assert!(strict);
+                assert!(envelope);
+            }
+            _ => panic!("expected Search command"),
+        }
+        match parse(&["vera", "search", "find auth"]) {
+            Commands::Search {
+                strict, envelope, ..
+            } => {
+                assert!(!strict, "--strict must be opt-in");
+                assert!(!envelope, "the bare JSON array must stay the default");
+            }
+            _ => panic!("expected Search command"),
+        }
     }
 
     #[test]

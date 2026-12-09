@@ -320,6 +320,9 @@ where
 
     info!(path = %repo_root.display(), "starting incremental update");
 
+    // Read HEAD before discovery, matching the full-index pipeline.
+    let source_head = super::freshness::resolve_source_head(&repo_root);
+
     // ── 2. Discover current files on disk ────────────────────────
     let disc =
         discovery::discover_files_with_cancellation(&repo_root, &config.indexing, cancellation)
@@ -766,8 +769,12 @@ where
     let total_chunks = metadata_store
         .chunk_count()
         .context("failed to count chunks")?;
-    super::freshness::record_index_snapshot(&metadata_store, &config.indexing)
-        .context("failed to update index freshness metadata")?;
+    super::freshness::record_index_snapshot(
+        &metadata_store,
+        &config.indexing,
+        source_head.as_deref(),
+    )
+    .context("failed to update index freshness metadata")?;
     on_progress(UpdateProgress::StorageDone);
 
     let summary = UpdateSummary {

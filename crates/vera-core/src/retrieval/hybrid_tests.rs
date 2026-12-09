@@ -870,6 +870,121 @@ async fn search_hybrid_reranked_degrades_on_reranker_failure() {
         !results.is_empty(),
         "should return unreranked results when reranker fails"
     );
+    // A lost reranker keeps both retrieval legs: the mode stays hybrid (so
+    // `--strict` passes) but the reason is still reported.
+    assert_eq!(timings.retrieval_mode, Some(RetrievalMode::Hybrid));
+    let reason = timings.fallback_reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.starts_with("reranker_unavailable: ") && reason.contains("reranker timeout"),
+        "unexpected fallback_reason: {reason:?}"
+    );
+}
+
+#[tokio::test]
+async fn search_hybrid_reports_hybrid_and_hybrid_reranked_modes() {
+    use crate::embedding::test_helpers::MockProvider;
+    use crate::retrieval::reranker::test_helpers::MockReranker;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (index_dir, dim) = setup_test_index(tmp.path()).await;
+    let provider = MockProvider::new(dim);
+
+    let (_, timings) = search_hybrid(
+        &index_dir,
+        &provider,
+        "function",
+        "function",
+        &SearchFilters::default(),
+        10,
+        60.0,
+        dim,
+        50,
+    )
+    .await
+    .unwrap();
+    assert_eq!(timings.retrieval_mode, Some(RetrievalMode::Hybrid));
+    assert_eq!(timings.fallback_reason, None);
+
+    // result_limit 1 leaves a surplus, so the reranker really runs.
+    let (_, timings) = search_hybrid_reranked(
+        &index_dir,
+        &provider,
+        &MockReranker::new(),
+        "function",
+        "function",
+        &SearchFilters::default(),
+        10,
+        1,
+        60.0,
+        dim,
+        10,
+        50,
+    )
+    .await
+    .unwrap();
+    assert!(timings.reranking.is_some());
+    assert_eq!(timings.retrieval_mode, Some(RetrievalMode::HybridReranked));
+    assert_eq!(timings.fallback_reason, None);
+}
+
+/// A broken BM25 index leaves only the vector leg: `vector_only`, with the
+/// BM25 error as the reason.
+#[tokio::test]
+async fn search_hybrid_reports_vector_only_when_bm25_fails() {
+    use crate::embedding::test_helpers::MockProvider;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (index_dir, dim) = setup_test_index(tmp.path()).await;
+    // Opening a missing BM25 dir creates an empty index, so replace it with a
+    // plain file: the open then fails for real.
+    std::fs::remove_dir_all(index_dir.join("bm25")).unwrap();
+    std::fs::write(index_dir.join("bm25"), "not a tantivy index").unwrap();
+    let provider = MockProvider::new(dim);
+
+    let (results, timings) = search_hybrid(
+        &index_dir,
+        &provider,
+        "function",
+        "function",
+        &SearchFilters::default(),
+        10,
+        60.0,
+        dim,
+        50,
+    )
+    .await
+    .unwrap();
+    assert!(!results.is_empty(), "the vector leg must still answer");
+    assert_eq!(timings.retrieval_mode, Some(RetrievalMode::VectorOnly));
+    assert!(RetrievalMode::VectorOnly.is_degraded());
+    let reason = timings.fallback_reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.starts_with("bm25_search_failed: "),
+        "unexpected fallback_reason: {reason:?}"
+    );
+}
+
+#[test]
+fn retrieval_mode_serializes_to_the_documented_names() {
+    for (mode, name) in [
+        (RetrievalMode::Hybrid, "hybrid"),
+        (RetrievalMode::HybridReranked, "hybrid_reranked"),
+        (RetrievalMode::Bm25Only, "bm25_only"),
+        (RetrievalMode::VectorOnly, "vector_only"),
+    ] {
+        assert_eq!(serde_json::to_string(&mode).unwrap(), format!("\"{name}\""));
+        assert_eq!(mode.to_string(), name);
+    }
+    assert!(!RetrievalMode::Hybrid.is_degraded());
+    assert!(!RetrievalMode::HybridReranked.is_degraded());
+    assert_eq!(
+        RetrievalMode::HybridReranked.combine(RetrievalMode::Hybrid),
+        RetrievalMode::Hybrid
+    );
+    assert_eq!(
+        RetrievalMode::Bm25Only.combine(RetrievalMode::HybridReranked),
+        RetrievalMode::Bm25Only
+    );
 }
 
 #[tokio::test]
@@ -888,7 +1003,7 @@ async fn search_hybrid_reranked_degrades_on_embedding_failure() {
     let reranker = MockReranker::new();
 
     // Should fall back to BM25-only results (not crash/hang).
-    let (results, _timings) = search_hybrid_reranked(
+    let (results, timings) = search_hybrid_reranked(
         &index_dir,
         &provider,
         &reranker,
@@ -909,6 +1024,14 @@ async fn search_hybrid_reranked_degrades_on_embedding_failure() {
     assert!(
         !results.is_empty(),
         "should return BM25-only results when embedding API fails"
+    );
+    // The fallback is reported, not silent: reranking the surviving BM25
+    // pool must not promote it back to a hybrid mode.
+    assert_eq!(timings.retrieval_mode, Some(RetrievalMode::Bm25Only));
+    let reason = timings.fallback_reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.starts_with("vector_search_failed: ") && reason.contains("embedding API down"),
+        "unexpected fallback_reason: {reason:?}"
     );
 }
 

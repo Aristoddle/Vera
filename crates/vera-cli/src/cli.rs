@@ -243,20 +243,33 @@ pub enum Commands {
         long_about = "Inspect the current Vera setup for common configuration issues.\n\n\
                       Checks the persisted config, effective mode, local runtime or \
                       API environment variables, and whether the current repository \
-                      has a `.vera/` index. `--probe` adds a deeper read-only local \
-                      backend probe and never downloads or repairs missing assets.\n\n\
-                      Exits 1 if any check fails, so `vera doctor && vera index .` \
-                      stops on a broken setup. Warnings do not affect the exit \
-                      code.\n\n\
+                      has a certified `.vera/` index. A missing index, or one whose \
+                      build never reached certification, is a failing check. \
+                      `--probe` adds a deeper read-only local backend probe and never \
+                      downloads or repairs missing assets. `--probe-query` runs one \
+                      search and fails if it fell back to BM25-only or vector-only \
+                      retrieval.\n\n\
+                      Exits 1 if any check fails. Warnings do not affect the exit \
+                      code. Before the first index, use \
+                      `vera doctor --skip-index && vera index .`.\n\n\
                       Examples:\n  \
                       vera doctor\n  \
                       vera doctor --probe\n  \
+                      vera doctor --probe-query \"config loading\"\n  \
+                      vera doctor --skip-index\n  \
                       vera doctor --json"
     )]
     Doctor {
         /// Run a deeper read-only probe of local backend init.
         #[arg(long, visible_alias = "deep")]
         probe: bool,
+        /// Run one search against the current index and report its retrieval
+        /// mode; a BM25-only or vector-only fallback fails the check.
+        #[arg(long, value_name = "QUERY")]
+        probe_query: Option<String>,
+        /// Skip the current-index check (for a setup with no index yet).
+        #[arg(long)]
+        skip_index: bool,
     },
 
     /// Repair the configured Vera backend.
@@ -426,6 +439,23 @@ pub enum Commands {
         /// Use default mode for targeted retrieval of full implementations.
         #[arg(long)]
         compact: bool,
+
+        /// Exit non-zero when the search lost a retrieval leg (BM25-only or
+        /// vector-only fallback). Results are still printed first.
+        ///
+        /// A reranker that is unavailable does not trip this: retrieval itself
+        /// stayed hybrid. The reason is reported either way.
+        #[arg(long)]
+        strict: bool,
+
+        /// With --json, print an object instead of a bare array:
+        /// {"retrieval_mode", "fallback_reason", "results"}.
+        ///
+        /// The bare array stays the default because existing consumers parse
+        /// a top-level list. retrieval_mode is one of hybrid, hybrid_reranked,
+        /// bm25_only, vector_only.
+        #[arg(long)]
+        envelope: bool,
 
         #[command(flatten)]
         backend: crate::helpers::LocalBackendFlags,
