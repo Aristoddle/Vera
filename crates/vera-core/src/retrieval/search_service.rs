@@ -18,7 +18,7 @@ use crate::retrieval::dynamic_reranker::DynamicReranker;
 use crate::retrieval::exact_matches::augment_exact_match_candidates_with_store;
 pub use crate::retrieval::exact_matches::augment_multi_query_exact_matches;
 use crate::retrieval::hybrid::{
-    SearchStores, compute_vector_candidates, search_hybrid_reranked_with_stores,
+    RetrievalMode, SearchStores, compute_vector_candidates, search_hybrid_reranked_with_stores,
     search_hybrid_with_stores,
 };
 use crate::retrieval::query_classifier::{QueryType, classify_query, params_for_query_type};
@@ -26,7 +26,11 @@ use crate::retrieval::ranking::{RankingStage, is_path_weighted_query};
 use crate::retrieval::{apply_filters, search_bm25_with_stores_and_filters};
 use crate::types::{SearchFilters, SearchResult};
 
-/// Timing data for each stage of the search pipeline.
+/// Timing data for each stage of the search pipeline, plus the retrieval
+/// mode the search ended in.
+///
+/// The mode rides here because every search entry point (CLI, MCP, deep and
+/// multi-query search, eval) already returns this struct.
 #[derive(Debug, Default)]
 pub struct SearchTimings {
     pub embedding: Option<Duration>,
@@ -36,6 +40,31 @@ pub struct SearchTimings {
     pub reranking: Option<Duration>,
     pub augmentation: Option<Duration>,
     pub total: Option<Duration>,
+    /// `None` until a search ran; aggregate with [`SearchTimings::merge_mode`].
+    pub retrieval_mode: Option<RetrievalMode>,
+    /// Why a search did not run as full hybrid retrieval, e.g.
+    /// `model_mismatch: ...` or `vector_search_failed: ...`. Also set for a
+    /// lost reranker, which leaves the mode unchanged.
+    pub fallback_reason: Option<String>,
+}
+
+impl SearchTimings {
+    /// Fold a sub-search's mode and reason into an aggregate (multi-query and
+    /// deep search). The most degraded mode wins; the first reason is kept,
+    /// preferring one from a degraded sub-search.
+    pub fn merge_mode(&mut self, incoming: &SearchTimings) {
+        let Some(incoming_mode) = incoming.retrieval_mode else {
+            return;
+        };
+        let previous = self.retrieval_mode;
+        let combined = previous.map_or(incoming_mode, |mode| mode.combine(incoming_mode));
+        self.retrieval_mode = Some(combined);
+        let degraded_now =
+            incoming_mode.is_degraded() && !previous.is_some_and(|m| m.is_degraded());
+        if incoming.fallback_reason.is_some() && (self.fallback_reason.is_none() || degraded_now) {
+            self.fallback_reason = incoming.fallback_reason.clone();
+        }
+    }
 }
 
 impl From<crate::retrieval::hybrid::HybridTimings> for SearchTimings {
@@ -48,6 +77,8 @@ impl From<crate::retrieval::hybrid::HybridTimings> for SearchTimings {
             reranking: t.reranking,
             augmentation: None,
             total: None,
+            retrieval_mode: t.retrieval_mode,
+            fallback_reason: t.fallback_reason,
         }
     }
 }
@@ -223,12 +254,16 @@ impl SearchContext {
         let stores = self.search_stores(index_dir)?;
 
         let Some(provider) = self.provider.as_ref() else {
-            if let Some(error) = self.provider_error.as_deref() {
-                warn!(
-                    "embedding provider unavailable ({}), using BM25-only search",
-                    error
-                );
-            }
+            let reason = match self.provider_error.as_deref() {
+                Some(error) => {
+                    warn!(
+                        "embedding provider unavailable ({}), using BM25-only search",
+                        error
+                    );
+                    format!("embedding_provider_unavailable: {error}")
+                }
+                None => "no_embedding_provider: search context is BM25-only".to_string(),
+            };
             return run_bm25_only(
                 query,
                 filters,
@@ -236,6 +271,7 @@ impl SearchContext {
                 result_limit,
                 total_start,
                 &stores,
+                reason,
             );
         };
 
@@ -272,6 +308,7 @@ impl SearchContext {
                     result_limit,
                     total_start,
                     &stores,
+                    format!("model_mismatch: index model '{s_model}', active model '{model_name}'"),
                 );
             }
             // A changed document prefix means the stored vectors live in a
@@ -291,6 +328,11 @@ impl SearchContext {
                     result_limit,
                     total_start,
                     &stores,
+                    format!(
+                        "document_prefix_mismatch: index prefix '{}', active prefix '{}'",
+                        s_prefix.as_deref().unwrap_or(""),
+                        active_prefix
+                    ),
                 );
             }
             if let Ok(dim) = s_dim.parse::<usize>() {
@@ -308,6 +350,9 @@ impl SearchContext {
                         result_limit,
                         total_start,
                         &stores,
+                        format!(
+                            "dimension_mismatch: index dimension {dim} exceeds provider dimension {provider_dim}"
+                        ),
                     );
                 }
                 stored_dim = dim;
@@ -515,6 +560,7 @@ fn run_bm25_only(
     result_limit: usize,
     total_start: Instant,
     stores: &Arc<SearchStores>,
+    fallback_reason: String,
 ) -> Result<(Vec<SearchResult>, SearchTimings)> {
     let bm25_start = Instant::now();
     let metadata_store = stores
@@ -543,6 +589,8 @@ fn run_bm25_only(
         bm25: Some(bm25_elapsed),
         augmentation: Some(aug_start.elapsed()),
         total: Some(total_start.elapsed()),
+        retrieval_mode: Some(RetrievalMode::Bm25Only),
+        fallback_reason: Some(fallback_reason),
         ..Default::default()
     };
     Ok((apply_filters(results, filters, result_limit), timings))
@@ -702,6 +750,11 @@ mod tests {
         assert_eq!(results[0].file_path, "src/auth.rs");
         assert!(timings.bm25.is_some());
         assert!(timings.vector.is_none());
+        assert_eq!(timings.retrieval_mode, Some(RetrievalMode::Bm25Only));
+        assert_eq!(
+            timings.fallback_reason.as_deref(),
+            Some("model_mismatch: index model 'indexed-model', active model 'active-api-model'")
+        );
     }
 
     #[test]
@@ -771,6 +824,11 @@ mod tests {
         assert_eq!(results[0].file_path, "src/auth.rs");
         assert!(timings.bm25.is_some());
         assert!(timings.vector.is_none());
+        assert_eq!(timings.retrieval_mode, Some(RetrievalMode::Bm25Only));
+        assert_eq!(
+            timings.fallback_reason.as_deref(),
+            Some("document_prefix_mismatch: index prefix 'passage: ', active prefix ''")
+        );
     }
 
     #[test]
@@ -843,6 +901,12 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].file_path, "fastapi/dependencies/utils.py");
         assert!(timings.bm25.is_some());
+        // The run_bm25_only path is a lost vector leg and must say so.
+        assert_eq!(timings.retrieval_mode, Some(RetrievalMode::Bm25Only));
+        assert_eq!(
+            timings.fallback_reason.as_deref(),
+            Some("no_embedding_provider: search context is BM25-only")
+        );
         // The query above is one `reranking_wanted` accepts, so this pins the
         // invariant `bm25_only`'s placeholder backend rests on: `search` returns
         // on the BM25-only path before any reranker is resolved.

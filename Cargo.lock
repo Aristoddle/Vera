@@ -4136,7 +4136,7 @@ dependencies = [
 
 [[package]]
 name = "vera2"
-version = "0.12.16-aristoddle.2"
+version = "0.12.16-aristoddle.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -4158,7 +4158,7 @@ dependencies = [
 
 [[package]]
 name = "vera2-core"
-version = "0.12.16-aristoddle.2"
+version = "0.12.16-aristoddle.3"
 dependencies = [
  "anyhow",
  "cap-std",
@@ -4252,7 +4252,7 @@ dependencies = [
 
 [[package]]
 name = "vera2-mcp"
-version = "0.12.16-aristoddle.2"
+version = "0.12.16-aristoddle.3"
 dependencies = [
  "anyhow",
  "notify",
@@ -4267,7 +4267,7 @@ dependencies = [
 
 [[package]]
 name = "vera2-serve"
-version = "0.12.16-aristoddle.2"
+version = "0.12.16-aristoddle.3"
 dependencies = [
  "anyhow",
  "axum",

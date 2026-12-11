@@ -678,6 +678,14 @@ impl MetadataStore {
         Ok(())
     }
 
+    /// Remove a key from index_metadata. Removing an absent key is a no-op.
+    pub fn delete_index_meta(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM index_metadata WHERE key = ?1", params![key])
+            .context("failed to delete index metadata")?;
+        Ok(())
+    }
+
     /// Retrieve a key's value from index_metadata.
     pub fn get_index_meta(&self, key: &str) -> Result<Option<String>> {
         let result: Option<String> = self

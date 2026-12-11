@@ -380,13 +380,116 @@ async fn cancellation_stops_an_in_flight_embedding_request() {
     started.notified().await;
     cancellation.cancel();
 
-    let error = tokio::time::timeout(Duration::from_millis(250), task)
+    // The provider never returns, so any finite bound proves the request was
+    // cancelled. The bound is not tighter because cancellation now joins the
+    // store worker (closing its SQLite and Tantivy handles) before the
+    // staging directory is removed, and under a loaded parallel test run that
+    // join alone can take longer than a quarter second.
+    let error = tokio::time::timeout(Duration::from_secs(5), task)
         .await
         .expect("cancellation must stop the active embedding request")
         .unwrap()
         .unwrap_err();
     assert!(error.to_string().contains("cancel"));
     assert!(!dir.path().join(".vera").exists());
+}
+
+/// The signal path (SIGINT/SIGTERM in `vera index`) cancels the token while a
+/// build is staged. The staging guard must then remove `.vera.build`, which
+/// is what an orphaned build looked like on steambox when a kill skipped it.
+#[tokio::test]
+async fn cancellation_mid_build_removes_the_staging_directory() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+    let build_dir = sibling_index_dir(&index_dir(dir.path()), INDEX_BUILD_SUFFIX);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let provider = BlockingProvider {
+        started: started.clone(),
+    };
+    let config = default_config();
+    let cancellation = CancellationToken::new();
+    let task_cancellation = cancellation.clone();
+    let path = dir.path().to_path_buf();
+
+    let task = tokio::spawn(async move {
+        super::index_repository_with_progress_and_cancellation(
+            &path,
+            &provider,
+            &config,
+            "mock-model",
+            |_| {},
+            &task_cancellation,
+        )
+        .await
+    });
+    started.notified().await;
+    assert!(
+        build_dir.exists(),
+        "fixture must be mid-build with a staging dir at {}",
+        build_dir.display()
+    );
+    cancellation.cancel();
+
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("cancellation must stop the build")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        !build_dir.exists(),
+        "cancelled build left {} behind",
+        build_dir.display()
+    );
+    assert!(!dir.path().join(".vera").exists());
+}
+
+/// A build of a git work tree stamps `source_head` with the commit HEAD
+/// pointed at when the build started.
+#[tokio::test]
+async fn successful_index_stamps_source_head_in_a_git_repo() {
+    let dir = TempDir::new().unwrap();
+    write_window_corpus(dir.path(), 2);
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8(output.stdout).unwrap())
+    };
+    let committed = git(&["init", "-q"]).is_some()
+        && git(&["add", "."]).is_some()
+        && git(&[
+            "-c",
+            "user.name=vera",
+            "-c",
+            "user.email=vera@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ])
+        .is_some();
+    if !committed {
+        return; // git unavailable on this runner
+    }
+    let head = git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+    let provider = MockProvider::new(8);
+    index_repository(dir.path(), &provider, &default_config(), "mock-model")
+        .await
+        .unwrap();
+
+    let store = MetadataStore::open(&index_dir(dir.path()).join(METADATA_DB)).unwrap();
+    assert_eq!(
+        store
+            .get_index_meta(super::super::freshness::SOURCE_HEAD_KEY)
+            .unwrap(),
+        Some(head)
+    );
 }
 
 #[tokio::test]

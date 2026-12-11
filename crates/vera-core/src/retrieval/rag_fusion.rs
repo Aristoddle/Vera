@@ -186,6 +186,7 @@ fn dedupe_queries_with_original(original: &str, alternatives: Vec<String>) -> Ve
 }
 
 fn merge_timings(target: &mut SearchTimings, incoming: &SearchTimings) {
+    target.merge_mode(incoming);
     add_duration(&mut target.embedding, incoming.embedding);
     add_duration(&mut target.bm25, incoming.bm25);
     add_duration(&mut target.vector, incoming.vector);
@@ -278,10 +279,60 @@ mod tests {
             reranking: Some(Duration::from_millis(50)),
             augmentation: Some(Duration::from_millis(60)),
             total: None,
+            retrieval_mode: Some(crate::retrieval::RetrievalMode::HybridReranked),
+            fallback_reason: None,
         };
         merge_timings(&mut target, &incoming);
         merge_timings(&mut target, &incoming);
         assert_eq!(target.embedding, Some(Duration::from_millis(20)));
         assert_eq!(target.bm25, Some(Duration::from_millis(40)));
+        assert_eq!(
+            target.retrieval_mode,
+            Some(crate::retrieval::RetrievalMode::HybridReranked)
+        );
+    }
+
+    /// One degraded rewrite makes the whole deep search degraded, and its
+    /// reason survives the merge even when a healthier sub-search came first.
+    #[test]
+    fn merge_timings_reports_the_most_degraded_mode() {
+        use crate::retrieval::RetrievalMode;
+        let mut target = SearchTimings::default();
+        let reranked = SearchTimings {
+            retrieval_mode: Some(RetrievalMode::HybridReranked),
+            ..Default::default()
+        };
+        let reranker_lost = SearchTimings {
+            retrieval_mode: Some(RetrievalMode::Hybrid),
+            fallback_reason: Some("reranker_unavailable: 503".to_string()),
+            ..Default::default()
+        };
+        let bm25_only = SearchTimings {
+            retrieval_mode: Some(RetrievalMode::Bm25Only),
+            fallback_reason: Some("vector_search_failed: timeout".to_string()),
+            ..Default::default()
+        };
+
+        merge_timings(&mut target, &reranked);
+        assert_eq!(target.retrieval_mode, Some(RetrievalMode::HybridReranked));
+        merge_timings(&mut target, &reranker_lost);
+        assert_eq!(target.retrieval_mode, Some(RetrievalMode::Hybrid));
+        assert_eq!(
+            target.fallback_reason.as_deref(),
+            Some("reranker_unavailable: 503")
+        );
+        merge_timings(&mut target, &bm25_only);
+        assert_eq!(target.retrieval_mode, Some(RetrievalMode::Bm25Only));
+        assert_eq!(
+            target.fallback_reason.as_deref(),
+            Some("vector_search_failed: timeout"),
+            "the degraded sub-search's reason must replace a reranker note"
+        );
+        merge_timings(&mut target, &reranked);
+        assert_eq!(
+            target.retrieval_mode,
+            Some(RetrievalMode::Bm25Only),
+            "a later healthy sub-search must not hide the degradation"
+        );
     }
 }
