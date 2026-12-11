@@ -2,14 +2,16 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
 use super::*;
 use crate::CancellationToken;
 use crate::config::VeraConfig;
+use crate::discovery::discover_files;
 use crate::embedding::test_helpers::MockProvider;
 use crate::embedding::{EmbeddingError, EmbeddingProvider};
 use crate::storage::bm25::Bm25Index;
@@ -119,6 +121,41 @@ fn write_window_corpus(dir: &Path, file_count: usize) {
             format!("fn item_{index}() {{}}\n"),
         )
         .unwrap();
+    }
+}
+
+/// Process-unique temp root for the build-lock tests.
+///
+/// `tempfile` already makes each `TempDir` unique, but these tests touch
+/// sibling paths (`<repo>/.vera.index.lock`, `.vera.build`) that must never
+/// coincide with another test in this process. Deriving the root from the pid
+/// and a process-wide counter makes that explicit, so a same-path flock
+/// collision cannot arise from test reuse even if a temp backend hands out a
+/// repeated directory.
+fn test_temp_root() -> TempDir {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    tempfile::Builder::new()
+        .prefix(&format!("vera-test-{}-{unique}-", std::process::id()))
+        .tempdir()
+        .expect("create process-unique temp root")
+}
+
+/// Wait until `path` exists, up to `timeout`.
+///
+/// The indexing pipeline opens its staging stores on a worker thread that can
+/// lag the first embedding call, so a test must not assert on staging files
+/// immediately after a provider notification.
+fn wait_for_path(path: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if path.exists() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -705,4 +742,216 @@ async fn successful_index_publishes_hashes_and_freshness() {
             .unwrap()
             .is_some()
     );
+}
+
+/// A provider that blocks in the first embedding call until released, so a
+/// build can be held mid-flight while a second build attempts the same repo.
+struct ReleaseAfterProvider {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    released: std::sync::atomic::AtomicBool,
+    dim: usize,
+}
+
+impl EmbeddingProvider for ReleaseAfterProvider {
+    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        self.started.notify_one();
+        // One-shot: the first call blocks until the test releases the holder;
+        // any later window returns immediately so the build can finish.
+        if self
+            .released
+            .swap(true, std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(texts.iter().map(|_| vec![0.5; self.dim]).collect());
+        }
+        self.release.notified().await;
+        Ok(texts.iter().map(|_| vec![0.5; self.dim]).collect())
+    }
+
+    fn expected_dim(&self) -> Option<usize> {
+        Some(self.dim)
+    }
+}
+
+#[test]
+fn index_build_lock_is_exclusive_and_released_when_dropped() {
+    let dir = test_temp_root();
+    let idx_dir = index_dir(dir.path());
+
+    let first = IndexBuildLock::acquire(&idx_dir).expect("first build should acquire the lock");
+    assert!(idx_dir.parent().unwrap().join(".vera.index.lock").exists());
+
+    let error = IndexBuildLock::acquire(&idx_dir).expect_err("second build should fail");
+    let message = error.to_string();
+    assert!(
+        message.contains("already in progress"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        message.contains(".vera.index.lock"),
+        "unexpected error: {message}"
+    );
+
+    drop(first);
+    IndexBuildLock::acquire(&idx_dir).expect("lock should be free after drop");
+}
+
+#[test]
+fn index_lock_file_is_not_indexed_even_with_default_excludes_disabled() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+    fs::write(dir.path().join(".vera.index.lock"), "4242").unwrap();
+
+    let mut config = default_config();
+    config.indexing.no_default_excludes = true;
+    let discovery = discover_files(dir.path(), &config.indexing).unwrap();
+
+    let indexed: Vec<&str> = discovery
+        .files
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .collect();
+    assert!(indexed.contains(&"main.rs"), "{indexed:?}");
+    assert!(
+        !indexed.contains(&".vera.index.lock"),
+        "index lock file must not be indexed: {indexed:?}"
+    );
+}
+
+#[test]
+fn index_lock_file_is_an_index_artifact_for_the_watcher() {
+    let dir = TempDir::new().unwrap();
+    let idx_dir = index_dir(dir.path());
+
+    assert!(path_in_index_artifacts(
+        &idx_dir,
+        &idx_dir.join("metadata.db")
+    ));
+    assert!(path_in_index_artifacts(
+        &idx_dir,
+        &idx_dir.parent().unwrap().join(".vera.index.lock")
+    ));
+    assert!(!path_in_index_artifacts(
+        &idx_dir,
+        &idx_dir.parent().unwrap().join("main.rs")
+    ));
+}
+
+#[tokio::test]
+async fn concurrent_build_through_symlink_fails_fast_and_preserves_staging() {
+    let repo = test_temp_root();
+    write_window_corpus(repo.path(), 3);
+    let outside = test_temp_root();
+    std::os::unix::fs::symlink(repo.path(), outside.path().join("alias")).unwrap();
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let provider = ReleaseAfterProvider {
+        started: started.clone(),
+        release: release.clone(),
+        released: std::sync::atomic::AtomicBool::new(false),
+        dim: 8,
+    };
+
+    let repo_path = repo.path().to_path_buf();
+    let first = tokio::spawn(async move {
+        index_repository_with_progress_and_cancellation_with_window_target(
+            &repo_path,
+            &provider,
+            &default_config(),
+            "mock-model",
+            |_| {},
+            &CancellationToken::new(),
+            2,
+        )
+        .await
+    });
+
+    // The first build is inside embedding, so it holds the lock and has its
+    // staging directory in place.
+    started.notified().await;
+    let idx_dir = index_dir(repo.path());
+    let build_dir = sibling_index_dir(&idx_dir, "build");
+    assert!(
+        build_dir.exists(),
+        "first build should have created staging"
+    );
+
+    // The store worker opens staging metadata.db on its own thread and can
+    // lag the first embedding call, so wait for it instead of asserting
+    // immediately: a bare exists() here races the build task.
+    assert!(
+        wait_for_path(&build_dir.join("metadata.db"), Duration::from_secs(60)),
+        "first build should have opened staging metadata.db in {}",
+        build_dir.display()
+    );
+
+    // Canary: if a concurrent build removes/recreates `.vera.build`, this
+    // file disappears. The original staging files must still be in place too.
+    // We deliberately don't snapshot the exact file list: the first build's own
+    // SQLite journal can appear/disappear underneath us without the second
+    // build touching anything.
+    fs::write(build_dir.join(".concurrency-canary"), "keep me").unwrap();
+
+    // Second build through a symlink to the same canonical repo must fail fast
+    // before touching staging or the live index.
+    let error = index_repository_with_progress_and_cancellation_with_window_target(
+        &outside.path().join("alias"),
+        &MockProvider::new(8),
+        &default_config(),
+        "mock-model",
+        |_| {},
+        &CancellationToken::new(),
+        2,
+    )
+    .await
+    .unwrap_err();
+
+    let message = error.to_string();
+    assert!(
+        message.contains("already in progress"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        message.contains(".vera.index.lock"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        build_dir.exists(),
+        "concurrent build must not remove staging"
+    );
+    assert_eq!(
+        fs::read_to_string(build_dir.join(".concurrency-canary")).unwrap(),
+        "keep me"
+    );
+    assert!(
+        build_dir.join("metadata.db").exists(),
+        "concurrent build must not remove or replace staging files"
+    );
+    assert!(
+        !idx_dir.exists(),
+        "concurrent build must not publish an index"
+    );
+
+    // Release the first build; it completes and publishes.
+    release.notify_one();
+    let summary = first.await.unwrap().expect("first build should succeed");
+    assert!(summary.chunks_created > 0);
+    assert!(idx_dir.join("metadata.db").exists());
+    assert!(idx_dir.join("vectors.db").exists());
+
+    // After the first lock drops, a subsequent build through the symlink
+    // succeeds cleanly.
+    let third = index_repository_with_progress_and_cancellation_with_window_target(
+        &outside.path().join("alias"),
+        &MockProvider::new(8),
+        &default_config(),
+        "mock-model",
+        |_| {},
+        &CancellationToken::new(),
+        1000,
+    )
+    .await
+    .expect("build after lock release should succeed");
+    assert!(third.chunks_created > 0);
 }

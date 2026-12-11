@@ -34,6 +34,9 @@ tree-sitter = "0.26"
 rusqlite = { version = "0.39", features = ["bundled"] }
 tantivy = "0.26"
 
+# Cross-process build locking (flock on Unix)
+fs2 = "0.4"
+
 # CLI
 clap = { version = "4", features = ["derive"] }
 
