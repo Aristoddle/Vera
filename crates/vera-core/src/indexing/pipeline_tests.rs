@@ -1,8 +1,8 @@
 //! Tests for the indexing pipeline orchestrator.
 
 use std::fs;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,8 @@ use crate::config::VeraConfig;
 use crate::discovery::discover_files;
 use crate::embedding::test_helpers::MockProvider;
 use crate::embedding::{EmbeddingError, EmbeddingProvider};
+use crate::indexing::update_repository;
+use crate::indexing::update_repository_with_progress;
 use crate::storage::bm25::Bm25Index;
 use crate::storage::metadata::MetadataStore;
 use crate::storage::vector::VectorStore;
@@ -954,4 +956,232 @@ async fn concurrent_build_through_symlink_fails_fast_and_preserves_staging() {
     .await
     .expect("build after lock release should succeed");
     assert!(third.chunks_created > 0);
+}
+
+/// Create `outside/alias` -> `repo` and return the alias path, so a competing
+/// writer can address the same repository through a non-canonical path.
+fn symlink_alias(repo: &Path, outside: &Path) -> PathBuf {
+    let alias = outside.join("alias");
+    std::os::unix::fs::symlink(repo, &alias).expect("create symlink alias");
+    alias
+}
+
+#[tokio::test]
+async fn incremental_update_fails_fast_when_full_build_holds_lock() {
+    let repo = test_temp_root();
+    write_window_corpus(repo.path(), 3);
+    let provider = MockProvider::new(8);
+    index_repository(repo.path(), &provider, &default_config(), "mock-model")
+        .await
+        .unwrap();
+
+    fs::write(repo.path().join("new_marker.rs"), "fn new_marker() {}\n").unwrap();
+    let idx_dir = index_dir(repo.path());
+    let fingerprint_before = index_fingerprint(&idx_dir);
+
+    // Full build blocks in its first embedding call, so it holds the build
+    // lock and has its staging directory in place.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let full_provider = ReleaseAfterProvider {
+        started: started.clone(),
+        release: release.clone(),
+        released: AtomicBool::new(false),
+        dim: 8,
+    };
+    let repo_path = repo.path().to_path_buf();
+    let build = tokio::spawn(async move {
+        index_repository_with_progress_and_cancellation_with_window_target(
+            &repo_path,
+            &full_provider,
+            &default_config(),
+            "mock-model",
+            |_| {},
+            &CancellationToken::new(),
+            2,
+        )
+        .await
+    });
+
+    started.notified().await;
+    let build_dir = sibling_index_dir(&idx_dir, "build");
+    assert!(
+        wait_for_path(&build_dir.join("metadata.db"), Duration::from_secs(60)),
+        "full build should have opened staging metadata.db"
+    );
+    // Canary: a competing writer must not delete or recreate staging.
+    fs::write(build_dir.join(".concurrency-canary"), "keep me").unwrap();
+
+    // The incremental update arrives through a symlink to the same repo, so it
+    // resolves to the same lock and must fail fast without touching `.vera`.
+    let outside = test_temp_root();
+    let alias = symlink_alias(repo.path(), outside.path());
+    let error = update_repository(&alias, &provider, &default_config(), "mock-model")
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("already in progress"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        message.contains(".vera.index.lock"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        message.contains("held by PID"),
+        "unexpected error: {message}"
+    );
+
+    // The live index is untouched: no partial incremental writes, and the
+    // full build's staging directory still has its canary and metadata.
+    assert_eq!(index_fingerprint(&idx_dir), fingerprint_before);
+    let bm25 = Bm25Index::open(&idx_dir.join("bm25")).unwrap();
+    assert!(
+        bm25.search("new_marker", 10).unwrap().is_empty(),
+        "failed incremental update must not index the new file"
+    );
+    assert!(
+        build_dir.exists(),
+        "concurrent build must not remove staging"
+    );
+    assert_eq!(
+        fs::read_to_string(build_dir.join(".concurrency-canary")).unwrap(),
+        "keep me"
+    );
+
+    // Release the full build; it completes and publishes.
+    release.notify_one();
+    let summary = build
+        .await
+        .expect("build task")
+        .expect("full build should succeed");
+    assert!(summary.chunks_created > 0);
+    assert!(idx_dir.join("metadata.db").exists());
+    assert!(
+        !Bm25Index::open(&idx_dir.join("bm25"))
+            .unwrap()
+            .search("new_marker", 10)
+            .unwrap()
+            .is_empty(),
+        "full build should index the new file"
+    );
+}
+
+#[tokio::test]
+async fn full_build_fails_fast_when_incremental_update_holds_lock() {
+    let repo = test_temp_root();
+    write_window_corpus(repo.path(), 3);
+    let provider = MockProvider::new(8);
+    index_repository(repo.path(), &provider, &default_config(), "mock-model")
+        .await
+        .unwrap();
+
+    fs::write(
+        repo.path().join("updated_marker.rs"),
+        "fn updated_marker() {}\n",
+    )
+    .unwrap();
+    let idx_dir = index_dir(repo.path());
+    let fingerprint_before = index_fingerprint(&idx_dir);
+
+    // Incremental update blocks in its first embedding call, so it holds the
+    // lock while a full build tries the same repository through a symlink.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let update_provider = ReleaseAfterProvider {
+        started: started.clone(),
+        release: release.clone(),
+        released: AtomicBool::new(false),
+        dim: 8,
+    };
+    let repo_path = repo.path().to_path_buf();
+    let update = tokio::spawn(async move {
+        update_repository_with_progress(
+            &repo_path,
+            &update_provider,
+            &default_config(),
+            "mock-model",
+            |_| {},
+        )
+        .await
+    });
+
+    started.notified().await;
+
+    let outside = test_temp_root();
+    let alias = symlink_alias(repo.path(), outside.path());
+    let error = index_repository_with_progress_and_cancellation_with_window_target(
+        &alias,
+        &provider,
+        &default_config(),
+        "mock-model",
+        |_| {},
+        &CancellationToken::new(),
+        2,
+    )
+    .await
+    .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("already in progress"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        message.contains(".vera.index.lock"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        message.contains("held by PID"),
+        "unexpected error: {message}"
+    );
+
+    // The live index is still the pre-update index: the incremental update
+    // blocked before writing, and the full build never published.
+    assert_eq!(index_fingerprint(&idx_dir), fingerprint_before);
+    let bm25 = Bm25Index::open(&idx_dir.join("bm25")).unwrap();
+    assert!(
+        bm25.search("updated_marker", 10).unwrap().is_empty(),
+        "blocked incremental must not have written yet"
+    );
+    assert!(!bm25.search("item", 10).unwrap().is_empty());
+
+    // Release the incremental update; it applies its writes.
+    release.notify_one();
+    let summary = update
+        .await
+        .expect("update task")
+        .expect("incremental update should succeed");
+    assert_eq!(summary.files_added, 1);
+    assert!(
+        !Bm25Index::open(&idx_dir.join("bm25"))
+            .unwrap()
+            .search("updated_marker", 10)
+            .unwrap()
+            .is_empty(),
+        "incremental update should index the new file"
+    );
+
+    // Once the incremental releases the lock, a full build through the same
+    // symlink succeeds and produces a coherent index containing both files.
+    let third = index_repository_with_progress_and_cancellation_with_window_target(
+        &alias,
+        &provider,
+        &default_config(),
+        "mock-model",
+        |_| {},
+        &CancellationToken::new(),
+        1000,
+    )
+    .await
+    .expect("full build after incremental release should succeed");
+    assert!(third.chunks_created > 0);
+    assert!(
+        !Bm25Index::open(&idx_dir.join("bm25"))
+            .unwrap()
+            .search("updated_marker", 10)
+            .unwrap()
+            .is_empty(),
+        "full build should preserve the incremental change"
+    );
 }

@@ -1012,7 +1012,8 @@ fn parse_discovered_files_parallel(
     ))
 }
 
-/// Exclusive, OS-backed lock covering one repository's full index build.
+/// Exclusive, OS-backed lock covering one repository's index build or
+/// incremental update.
 ///
 /// The lock file is a sibling of `.vera` (`<repo>/.vera.index.lock`), so it is
 /// outside `.vera.build` (which `StagingIndex::new` deletes and recreates) and
@@ -1020,11 +1021,16 @@ fn parse_discovered_files_parallel(
 /// directory recovery through the swap means a concurrent build cannot delete
 /// the first build's staging directory or open the same `vectors.db`.
 ///
+/// The same lock guards `update_repository`, which rewrites the live `.vera`
+/// in place instead of swapping a staging directory in. Both writers mutate
+/// the live index directory, so a full build and an incremental update must
+/// not overlap either.
+///
 /// `fs2` maps to `flock(2)` on Unix. The kernel releases the lock when the
 /// descriptor closes, so the guard is released on normal return, panic unwind,
 /// or SIGKILL — a crashed build never leaves a stale lock behind.
 #[derive(Debug)]
-struct IndexBuildLock {
+pub(crate) struct IndexBuildLock {
     file: Option<std::fs::File>,
     path: PathBuf,
 }
@@ -1089,6 +1095,16 @@ impl Drop for IndexBuildLock {
         debug!(lock = %self.path.display(), "releasing index build lock");
         drop(self.file.take());
     }
+}
+
+/// Acquire the shared index build/update lock for `idx_dir`.
+///
+/// Full builds (`index_repository`) and incremental updates
+/// (`update_repository`) both mutate the live `.vera` directory, so they use
+/// this one lock. A competing writer fails fast with the lock path and holder
+/// PID instead of swapping or rewriting `.vera` underneath the other.
+pub(crate) fn acquire_index_build_lock(idx_dir: &Path) -> Result<IndexBuildLock> {
+    IndexBuildLock::acquire(idx_dir)
 }
 
 /// Read the advisory PID written by the current holder, if any.
