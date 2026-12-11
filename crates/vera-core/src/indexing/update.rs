@@ -318,6 +318,14 @@ where
         );
     }
 
+    // Full builds and incremental updates both mutate the live `.vera`
+    // directory — the build swaps it in, this updates it in place — so they
+    // share one exclusive lock. Acquire it before the first read of the index
+    // and hold it through the final freshness write, so a concurrent full
+    // build cannot swap `.vera` under this read-modify-write (and this
+    // update's writes cannot land on an inode a build moved).
+    let _index_build_lock = pipeline::acquire_index_build_lock(&idx_dir)?;
+
     info!(path = %repo_root.display(), "starting incremental update");
 
     // ── 2. Discover current files on disk ────────────────────────
