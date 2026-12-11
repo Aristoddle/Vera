@@ -6,14 +6,14 @@
 //! the SQLite KNN path for comparison or rollback.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, atomic::AtomicU64};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use memmap2::Mmap;
 use rusqlite::{Connection, OptionalExtension, ffi::sqlite3_auto_extension, params};
 use serde::{Deserialize, Serialize};
@@ -1276,6 +1276,16 @@ impl VectorStore {
         if items.is_empty() {
             return Ok(());
         }
+        // A full build writes into a freshly created staging store, so every id
+        // here should be new. Reject duplicates inside the batch before touching
+        // the database, naming the collision; the PRIMARY KEY below remains the
+        // backstop for anything that arrives from another path.
+        let mut seen = HashSet::with_capacity(items.len());
+        for (chunk_id, _) in items {
+            if !seen.insert(chunk_id) {
+                bail!("duplicate chunk id '{chunk_id}' in insert batch");
+            }
+        }
         self.refresh_flat()?;
         let tx = self
             .conn
@@ -1919,6 +1929,20 @@ mod tests {
         let dup: Vec<(&str, &[f32])> = vec![("c1", &[0.0, 0.0, 1.0, 0.0])];
         assert!(store.insert_batch_fresh(&dup).is_err());
         assert_eq!(store.count().unwrap(), 3);
+    }
+
+    #[test]
+    fn insert_batch_fresh_rejects_duplicate_ids_within_one_batch() {
+        let store = VectorStore::open_in_memory(4).unwrap();
+        let dup: Vec<(&str, &[f32])> =
+            vec![("c1", &[1.0, 0.0, 0.0, 0.0]), ("c1", &[0.0, 1.0, 0.0, 0.0])];
+        let error = store.insert_batch_fresh(&dup).unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate chunk id 'c1'"),
+            "unexpected error: {error}"
+        );
+        // The pre-check runs before any write, so the batch is all-or-nothing.
+        assert_eq!(store.count().unwrap(), 0);
     }
 
     #[test]

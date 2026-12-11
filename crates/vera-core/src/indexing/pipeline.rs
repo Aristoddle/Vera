@@ -4,11 +4,13 @@
 //! into a single `index_repository` entry point. Produces an [`IndexSummary`]
 //! describing the work performed.
 
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use fs2::FileExt;
 use rayon::prelude::*;
 use tracing::{debug, info, warn};
 
@@ -88,6 +90,8 @@ pub(crate) const INDEX_DIR_NAME: &str = ".vera";
 const INDEX_BUILD_SUFFIX: &str = "build";
 const INDEX_OLD_SUFFIX: &str = "old";
 pub(crate) const INDEX_STAGING_SUFFIXES: [&str; 2] = [INDEX_BUILD_SUFFIX, INDEX_OLD_SUFFIX];
+/// Suffix of the sibling file that serializes full index builds for one repo.
+pub(crate) const INDEX_LOCK_SUFFIX: &str = "index.lock";
 
 /// Subdirectory for BM25 (Tantivy) index files.
 const BM25_SUBDIR: &str = "bm25";
@@ -121,6 +125,9 @@ pub fn path_in_index_artifacts(idx_dir: &Path, path: &Path) -> bool {
         || INDEX_STAGING_SUFFIXES
             .iter()
             .any(|suffix| path.starts_with(sibling_index_dir(idx_dir, suffix)))
+        // The cross-process build lock lives next to `.vera`; the watcher must
+        // not react to it being created or rewritten on every build.
+        || path.starts_with(sibling_index_dir(idx_dir, INDEX_LOCK_SUFFIX))
 }
 
 // ── Pipeline entry point ─────────────────────────────────────────────
@@ -258,6 +265,12 @@ where
     info!(path = %repo_root.display(), "starting indexing");
 
     let idx_dir = index_dir(&repo_root);
+
+    // Serialize full builds for this repository from stale-directory recovery
+    // through the publish swap. A concurrent build must not delete this build's
+    // staging directory or open the same vectors.db; it fails fast instead.
+    let _index_build_lock = IndexBuildLock::acquire(&idx_dir)?;
+
     recover_index_directories(&idx_dir).context("failed to recover index directories")?;
 
     // ── 2. Discover files ────────────────────────────────────────
@@ -997,6 +1010,92 @@ fn parse_discovered_files_parallel(
         all_type_relations,
         file_states,
     ))
+}
+
+/// Exclusive, OS-backed lock covering one repository's full index build.
+///
+/// The lock file is a sibling of `.vera` (`<repo>/.vera.index.lock`), so it is
+/// outside `.vera.build` (which `StagingIndex::new` deletes and recreates) and
+/// outside `.vera` (which the publish swap renames). Holding it from stale
+/// directory recovery through the swap means a concurrent build cannot delete
+/// the first build's staging directory or open the same `vectors.db`.
+///
+/// `fs2` maps to `flock(2)` on Unix. The kernel releases the lock when the
+/// descriptor closes, so the guard is released on normal return, panic unwind,
+/// or SIGKILL — a crashed build never leaves a stale lock behind.
+#[derive(Debug)]
+struct IndexBuildLock {
+    file: Option<std::fs::File>,
+    path: PathBuf,
+}
+
+impl IndexBuildLock {
+    /// Acquire the exclusive build lock for `idx_dir`, failing fast when another
+    /// build holds it. The caller must keep the guard alive until the build has
+    /// been published; dropping it (or exiting) releases the lock.
+    fn acquire(idx_dir: &Path) -> Result<Self> {
+        let path = sibling_index_dir(idx_dir, INDEX_LOCK_SUFFIX);
+        // Truncation is deferred until after the lock is acquired (below), so a
+        // contender never sees or destroys the current holder's PID.
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .read(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("failed to open index build lock: {}", path.display()))?;
+
+        match file.try_lock_exclusive() {
+            Ok(()) => {
+                // Best-effort holder diagnostics. The PID is advisory only (it
+                // can be reused after the holder exits); the lock is the
+                // authority.
+                let mut file = file;
+                let _ = file.set_len(0);
+                use std::io::Write;
+                let _ = file.write_all(std::process::id().to_string().as_bytes());
+                let _ = file.flush();
+                Ok(Self {
+                    file: Some(file),
+                    path,
+                })
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let holder = read_lock_holder_pid(&path);
+                bail!(
+                    "index build already in progress for {} (lock: {}{})",
+                    idx_dir.display(),
+                    path.display(),
+                    holder
+                        .map(|pid| format!(", held by PID {pid}"))
+                        .unwrap_or_default(),
+                );
+            }
+            Err(error) => {
+                bail!(
+                    "failed to acquire index build lock {}: {error}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+impl Drop for IndexBuildLock {
+    fn drop(&mut self) {
+        // Closing the descriptor releases the OS lock (flock on Unix). Doing it
+        // here rather than relying on field drop makes the release point
+        // explicit and keeps the holder path in the log.
+        debug!(lock = %self.path.display(), "releasing index build lock");
+        drop(self.file.take());
+    }
+}
+
+/// Read the advisory PID written by the current holder, if any.
+fn read_lock_holder_pid(path: &Path) -> Option<u32> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|contents| contents.trim().parse().ok())
 }
 
 struct StagingIndex {

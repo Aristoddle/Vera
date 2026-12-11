@@ -901,15 +901,22 @@ fn build_overrides(root: &Path, config: &IndexingConfig) -> Result<Override> {
         }
         overrides.add("!.veraignore")?;
     }
-    // Index build staging dirs are internal artifacts, not configuration:
-    // they must stay excluded even when default excludes are switched off,
-    // or a crashed/concurrent build's leftovers would be indexed as source.
+    // Index build staging dirs and the cross-process build lock are internal
+    // artifacts, not configuration: they must stay excluded even when default
+    // excludes are switched off, or a crashed/concurrent build's leftovers
+    // would be indexed as source.
     let index_name = crate::indexing::pipeline::INDEX_DIR_NAME;
     for suffix in crate::indexing::pipeline::INDEX_STAGING_SUFFIXES {
         overrides
             .add(&format!("!{index_name}.{suffix}/"))
             .context("failed to exclude index staging directory")?;
     }
+    overrides
+        .add(&format!(
+            "!{index_name}.{}",
+            crate::indexing::pipeline::INDEX_LOCK_SUFFIX
+        ))
+        .context("failed to exclude index build lock file")?;
     for pattern in &config.extra_excludes {
         overrides
             .add(&format!("!{pattern}"))
