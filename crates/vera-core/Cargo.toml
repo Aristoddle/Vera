@@ -32,6 +32,8 @@ tantivy = { workspace = true }
 
 # HTTP client for embedding/reranker APIs
 reqwest = { workspace = true, features = ["stream"] }
+# Parses HTTP-date `Retry-After` values (already in the tree via hyper).
+httpdate = "1"
 rustls = { workspace = true }
 tree-sitter-rust = "0.24.2"
 tree-sitter-python = "0.25.0"

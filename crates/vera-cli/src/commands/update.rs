@@ -57,6 +57,9 @@ pub fn run(path: &str, json_output: bool, options: CommandOptions) -> anyhow::Re
     let (provider, model_name) = rt.block_on(vera_core::embedding::create_dynamic_provider(
         &config, backend,
     ))?;
+    // A full build pays for every vector before it publishes, so ride out
+    // provider rate limits (Retry-After, capped backoff, 30 min budget).
+    let provider = provider.with_indexing_retry_policy();
 
     // Check metadata mismatch. Read-only open: a missing database means
     // "no index yet", which the update itself will create.

@@ -51,7 +51,7 @@ pub async fn create_dynamic_reranker(
     let source = reranker_source(
         backend,
         config.retrieval.reranking_enabled,
-        RerankerConfig::from_env().is_ok(),
+        RerankerConfig::has_api_env(),
     );
 
     match source {

@@ -25,10 +25,12 @@ pub struct StoredConfig {
     pub local_embedding_model: Option<vera_core::local_models::LocalEmbeddingModelConfig>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApiEndpointConfig {
     pub base_url: String,
     pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -56,6 +58,7 @@ pub struct ApiSetupInput {
     pub base_url: String,
     pub model_id: String,
     pub api_key: String,
+    pub provider: Option<serde_json::Value>,
 }
 
 /// Load `config.json` verbatim. Every save helper re-reads through here and
@@ -126,18 +129,26 @@ pub fn save_runtime_config(config: &vera_core::config::VeraConfig) -> Result<()>
     save_config(&stored)
 }
 
+fn endpoint_config_from_input(input: &ApiSetupInput) -> Result<ApiEndpointConfig> {
+    let allow_non_zdr = vera_core::openrouter::allow_non_zdr_from_env();
+    let provider = vera_core::openrouter::resolve_openrouter_provider(
+        &input.base_url,
+        input.provider.as_ref(),
+        allow_non_zdr,
+    )?;
+    Ok(ApiEndpointConfig {
+        base_url: input.base_url.clone(),
+        model_id: input.model_id.clone(),
+        provider,
+    })
+}
+
 pub fn save_api_setup(embedding: &ApiSetupInput, reranker: Option<&ApiSetupInput>) -> Result<()> {
     let mut config = load_saved_config()?;
     config.backend = Some(vera_core::config::InferenceBackend::Api);
     config.local_mode = Some(false);
-    config.embedding_api = Some(ApiEndpointConfig {
-        base_url: embedding.base_url.clone(),
-        model_id: embedding.model_id.clone(),
-    });
-    config.reranker_api = reranker.map(|cfg| ApiEndpointConfig {
-        base_url: cfg.base_url.clone(),
-        model_id: cfg.model_id.clone(),
-    });
+    config.embedding_api = Some(endpoint_config_from_input(embedding)?);
+    config.reranker_api = reranker.map(endpoint_config_from_input).transpose()?;
     save_config(&config)?;
 
     let mut secrets = load_saved_secrets()?;
@@ -215,6 +226,13 @@ fn apply_saved_env_impl(force: bool) -> Result<()> {
     if let Some(embedding) = config.embedding_api.as_ref() {
         set_env_value("EMBEDDING_MODEL_BASE_URL", &embedding.base_url, force);
         set_env_value("EMBEDDING_MODEL_ID", &embedding.model_id, force);
+        set_optional_json_env_value(
+            vera_core::openrouter::EMBEDDING_PROVIDER_ENV,
+            embedding.provider.as_ref(),
+            force,
+        )?;
+    } else if force {
+        clear_process_env(vera_core::openrouter::EMBEDDING_PROVIDER_ENV);
     }
     if let Some(api_key) = secrets.embedding_api_key.as_deref() {
         set_env_value("EMBEDDING_MODEL_API_KEY", api_key, force);
@@ -223,6 +241,13 @@ fn apply_saved_env_impl(force: bool) -> Result<()> {
     if let Some(reranker) = config.reranker_api.as_ref() {
         set_env_value("RERANKER_MODEL_BASE_URL", &reranker.base_url, force);
         set_env_value("RERANKER_MODEL_ID", &reranker.model_id, force);
+        set_optional_json_env_value(
+            vera_core::openrouter::RERANKER_PROVIDER_ENV,
+            reranker.provider.as_ref(),
+            force,
+        )?;
+    } else if force {
+        clear_process_env(vera_core::openrouter::RERANKER_PROVIDER_ENV);
     }
     if let Some(api_key) = secrets.reranker_api_key.as_deref() {
         set_env_value("RERANKER_MODEL_API_KEY", api_key, force);
@@ -326,6 +351,19 @@ fn set_optional_env_value(key: &str, value: Option<&str>, force: bool) {
         None if force => clear_process_env(key),
         None => {}
     }
+}
+
+fn set_optional_json_env_value(
+    key: &str,
+    value: Option<&serde_json::Value>,
+    force: bool,
+) -> Result<()> {
+    let serialized = value
+        .map(serde_json::to_string)
+        .transpose()
+        .with_context(|| format!("failed to serialize {key}"))?;
+    set_optional_env_value(key, serialized.as_deref(), force);
+    Ok(())
 }
 
 fn apply_local_embedding_env(
@@ -519,9 +557,13 @@ mod tests {
         "EMBEDDING_MODEL_BASE_URL",
         "EMBEDDING_MODEL_ID",
         "EMBEDDING_MODEL_API_KEY",
+        vera_core::openrouter::EMBEDDING_PROVIDER_ENV,
         "RERANKER_MODEL_BASE_URL",
         "RERANKER_MODEL_ID",
         "RERANKER_MODEL_API_KEY",
+        vera_core::openrouter::RERANKER_PROVIDER_ENV,
+        vera_core::openrouter::OPENROUTER_PROVIDER_ENV,
+        vera_core::openrouter::OPENROUTER_ALLOW_NON_ZDR_ENV,
         vera_core::local_models::LOCAL_EMBEDDING_REPO_ENV,
         vera_core::local_models::LOCAL_EMBEDDING_DIR_ENV,
         vera_core::local_models::LOCAL_EMBEDDING_REVISION_ENV,
@@ -886,5 +928,110 @@ mod tests {
             let mode = fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "the rewritten file must stay private");
         }
+    }
+
+    #[test]
+    fn provider_field_survives_unrelated_config_saves() {
+        let _guard = with_stored_config(
+            r#"{
+              "backend": "api",
+              "local_mode": false,
+              "embedding_api": {
+                "base_url": "https://openrouter.ai/api/v1",
+                "model_id": "qwen/qwen3-embedding-8b",
+                "provider": {"zdr": true, "data_collection": "deny", "ignore": ["Nebius"]}
+              },
+              "reranker_api": {
+                "base_url": "https://openrouter.ai/api/v1",
+                "model_id": "qwen/qwen3-reranker-8b",
+                "provider": {"zdr": true, "data_collection": "deny"}
+              }
+            }"#,
+        );
+
+        let mut core = load_runtime_config().unwrap();
+        core.embedding.max_stored_dim = 4096;
+        save_runtime_config(&core).unwrap();
+        save_install_method(Some("source-build")).unwrap();
+
+        let reloaded = load_saved_config().unwrap();
+        assert_eq!(
+            reloaded.embedding_api.as_ref().unwrap().provider,
+            Some(serde_json::json!({
+                "zdr": true,
+                "data_collection": "deny",
+                "ignore": ["Nebius"]
+            }))
+        );
+        assert_eq!(
+            reloaded.reranker_api.as_ref().unwrap().provider,
+            Some(serde_json::json!({
+                "zdr": true,
+                "data_collection": "deny"
+            }))
+        );
+    }
+
+    #[test]
+    fn save_api_setup_persists_openrouter_zdr_and_strips_on_non_openrouter() {
+        let _guard = with_stored_config("{}");
+
+        let emb = ApiSetupInput {
+            base_url: "https://openrouter.ai/api/v1".into(),
+            model_id: "qwen/qwen3-embedding-8b".into(),
+            api_key: "or-key".into(),
+            provider: Some(serde_json::json!({"ignore": ["Nebius"]})),
+        };
+        let rr = ApiSetupInput {
+            base_url: "https://openrouter.ai/api/v1".into(),
+            model_id: "qwen/qwen3-reranker-8b".into(),
+            api_key: "or-key".into(),
+            provider: None,
+        };
+        save_api_setup(&emb, Some(&rr)).unwrap();
+
+        let saved = load_saved_config().unwrap();
+        assert_eq!(
+            saved.embedding_api.as_ref().unwrap().provider,
+            Some(serde_json::json!({
+                "zdr": true,
+                "data_collection": "deny",
+                "ignore": ["Nebius"]
+            }))
+        );
+        assert_eq!(
+            saved.reranker_api.as_ref().unwrap().provider,
+            Some(serde_json::json!({"zdr": true, "data_collection": "deny"}))
+        );
+
+        apply_saved_env_force().unwrap();
+        let emb_env: serde_json::Value = serde_json::from_str(
+            &std::env::var(vera_core::openrouter::EMBEDDING_PROVIDER_ENV).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(emb_env["zdr"], serde_json::json!(true));
+        assert_eq!(emb_env["ignore"], serde_json::json!(["Nebius"]));
+        let rr_env: serde_json::Value = serde_json::from_str(
+            &std::env::var(vera_core::openrouter::RERANKER_PROVIDER_ENV).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            rr_env,
+            serde_json::json!({"zdr": true, "data_collection": "deny"})
+        );
+
+        // Switching to a non-OpenRouter endpoint omits `provider` and clears env.
+        let local_emb = ApiSetupInput {
+            base_url: "http://127.0.0.1:1235/v1".into(),
+            model_id: "text-embedding-qwen3-embedding-8b".into(),
+            api_key: "local-no-auth".into(),
+            provider: Some(serde_json::json!({"zdr": true})),
+        };
+        save_api_setup(&local_emb, None).unwrap();
+        let after = load_saved_config().unwrap();
+        assert_eq!(after.embedding_api.as_ref().unwrap().provider, None);
+        apply_saved_env_force().unwrap();
+        assert!(std::env::var_os(vera_core::openrouter::EMBEDDING_PROVIDER_ENV).is_none());
+        assert!(std::env::var_os(vera_core::openrouter::RERANKER_PROVIDER_ENV).is_none());
     }
 }
