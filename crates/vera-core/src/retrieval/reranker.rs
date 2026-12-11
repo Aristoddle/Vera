@@ -15,7 +15,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::chunk_text::{file_name, normalize_path_tokens};
 use crate::retrieval::ranking::file_role_label;
@@ -121,6 +121,14 @@ pub struct RerankerConfig {
     /// matters more than latency, e.g. batch runs against free-tier
     /// endpoints with per-minute quotas.
     pub rate_limit_wait_cap: Option<Duration>,
+    /// OpenRouter provider-routing preferences sent as the request's
+    /// `provider` field. When `base_url` targets `openrouter.ai`, `ApiReranker`
+    /// automatically enforces `{"zdr": true, "data_collection": "deny"}`
+    /// merged with this value. Non-OpenRouter endpoints never receive `provider`.
+    pub openrouter_provider: Option<serde_json::Value>,
+    /// Explicit override permitting `zdr: false` or relaxed `data_collection`
+    /// on `openrouter.ai`. Defaults to `false` (fail-closed).
+    pub allow_non_zdr: bool,
 }
 
 impl RerankerConfig {
@@ -133,7 +141,16 @@ impl RerankerConfig {
             timeout: Duration::from_secs(30),
             max_retries: 2,
             rate_limit_wait_cap: None,
+            openrouter_provider: None,
+            allow_non_zdr: false,
         }
+    }
+
+    /// Return `true` when the required `RERANKER_MODEL_*` env vars are set.
+    pub fn has_api_env() -> bool {
+        ["RERANKER_MODEL_BASE_URL", "RERANKER_MODEL_ID", "RERANKER_MODEL_API_KEY"]
+            .iter()
+            .all(|k| std::env::var_os(k).is_some())
     }
 
     /// Create config from environment variables.
@@ -142,6 +159,9 @@ impl RerankerConfig {
     /// - `RERANKER_MODEL_BASE_URL`
     /// - `RERANKER_MODEL_ID`
     /// - `RERANKER_MODEL_API_KEY`
+    /// - `RERANKER_MODEL_PROVIDER_JSON` (optional)
+    /// - `VERA_OPENROUTER_PROVIDER_JSON` (optional)
+    /// - `VERA_OPENROUTER_ALLOW_NON_ZDR` (optional)
     pub fn from_env() -> Result<Self> {
         let base_url =
             std::env::var("RERANKER_MODEL_BASE_URL").context("RERANKER_MODEL_BASE_URL not set")?;
@@ -149,7 +169,17 @@ impl RerankerConfig {
         let api_key =
             std::env::var("RERANKER_MODEL_API_KEY").context("RERANKER_MODEL_API_KEY not set")?;
 
+        let configured_provider =
+            crate::openrouter::provider_from_env(crate::openrouter::RERANKER_PROVIDER_ENV)?;
+        let allow_non_zdr = crate::openrouter::allow_non_zdr_from_env();
+
         let mut config = Self::new(base_url, model_id, api_key);
+        config.allow_non_zdr = allow_non_zdr;
+        config.openrouter_provider = crate::openrouter::resolve_openrouter_provider(
+            &config.base_url,
+            configured_provider.as_ref(),
+            allow_non_zdr,
+        )?;
         if let Some(secs) = std::env::var("VERA_RERANK_RATE_LIMIT_WAIT_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -177,6 +207,18 @@ impl RerankerConfig {
         self.rate_limit_wait_cap = Some(cap);
         self
     }
+
+    /// Set OpenRouter provider preferences (sent as the `provider` field).
+    pub fn with_openrouter_provider(mut self, provider: Option<serde_json::Value>) -> Self {
+        self.openrouter_provider = provider;
+        self
+    }
+
+    /// Explicitly allow non-ZDR overrides (`zdr: false`, etc.) on OpenRouter.
+    pub fn with_allow_non_zdr(mut self, allow: bool) -> Self {
+        self.allow_non_zdr = allow;
+        self
+    }
 }
 
 // ── API-based reranker ───────────────────────────────────────────────
@@ -198,6 +240,8 @@ pub struct ApiReranker {
     /// rerank ecosystem. Detected once at construction; mirrors the
     /// embedding-side detection in `embedding/provider.rs`.
     is_voyage: bool,
+    /// Resolved OpenRouter provider preferences (present only for `openrouter.ai`).
+    openrouter_provider: Option<serde_json::Value>,
 }
 
 impl ApiReranker {
@@ -223,16 +267,33 @@ impl ApiReranker {
         max_rerank_batch: usize,
     ) -> Result<Self> {
         crate::init_tls();
-        let max_document_chars = std::env::var("VERA_MAX_RERANK_DOC_CHARS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4800);
         let client = reqwest::Client::builder()
             .timeout(config.timeout)
             .build()
             .context("failed to create HTTP client for reranker")?;
+        Self::new_with_client_and_batch(config, client, max_rerank_batch)
+    }
 
+    /// Build a reranker with an explicit HTTP client, enforcing host-keyed
+    /// OpenRouter ZDR policy regardless of how `config` was constructed.
+    fn new_with_client_and_batch(
+        config: RerankerConfig,
+        client: reqwest::Client,
+        max_rerank_batch: usize,
+    ) -> Result<Self> {
+        let max_document_chars = std::env::var("VERA_MAX_RERANK_DOC_CHARS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4800);
         let is_voyage = is_voyage_base_url(&config.base_url);
+        let openrouter_provider = crate::openrouter::resolve_openrouter_provider(
+            &config.base_url,
+            config.openrouter_provider.as_ref(),
+            config.allow_non_zdr,
+        )?;
+        if let Some(provider) = &openrouter_provider {
+            info!(%provider, "reranker requests carry OpenRouter provider preferences");
+        }
 
         Ok(Self {
             client,
@@ -240,6 +301,7 @@ impl ApiReranker {
             max_rerank_batch,
             max_document_chars,
             is_voyage,
+            openrouter_provider,
         })
     }
 
@@ -269,6 +331,7 @@ impl ApiReranker {
             documents,
             top,
             return_documents: Some(false),
+            provider: self.openrouter_provider.as_ref(),
         };
 
         let mut last_err = None;
@@ -697,6 +760,8 @@ struct RerankRequest<'a> {
     top: TopLimit,
     #[serde(skip_serializing_if = "Option::is_none")]
     return_documents: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<&'a serde_json::Value>,
 }
 
 /// Per-provider field name for the top-results limit.

@@ -467,6 +467,7 @@ fn rerank_request_serializes_top_n_for_non_voyage() {
         documents: &docs,
         top: TopLimit::TopN { top_n: 5 },
         return_documents: Some(false),
+        provider: None,
     };
     let json = serde_json::to_value(&body).unwrap();
     assert_eq!(json["top_n"], serde_json::json!(5));
@@ -485,6 +486,7 @@ fn rerank_request_serializes_top_k_for_voyage() {
         documents: &docs,
         top: TopLimit::TopK { top_k: 5 },
         return_documents: Some(false),
+        provider: None,
     };
     let json = serde_json::to_value(&body).unwrap();
     assert_eq!(json["top_k"], serde_json::json!(5));
@@ -508,4 +510,177 @@ fn rerank_response_accepts_data_field_alias() {
     let resp: RerankResponse = serde_json::from_str(payload).unwrap();
     assert_eq!(resp.results.len(), 1);
     assert_eq!(resp.results[0].index, 2);
+}
+
+// ── OpenRouter ZDR enforcement on rerank ────────────────────────
+
+async fn spawn_capture_rerank_server() -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server_bodies = std::sync::Arc::clone(&bodies);
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            loop {
+                let read = stream.read(&mut chunk).await.unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text[..end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= end + 4 + len {
+                        server_bodies.lock().unwrap().push(
+                            String::from_utf8_lossy(&buf[end + 4..end + 4 + len]).to_string(),
+                        );
+                        break;
+                    }
+                }
+            }
+            let resp_body = r#"{"results":[{"index":0,"relevance_score":0.95}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    (addr, bodies, server)
+}
+
+#[tokio::test]
+async fn openrouter_reranker_auto_enforces_zdr_and_merges_prefs_on_wire() {
+    let (addr, bodies, server) = spawn_capture_rerank_server().await;
+    let base = format!("http://openrouter.ai:{}/api/v1", addr.port());
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .resolve("openrouter.ai", addr)
+        .build()
+        .unwrap();
+
+    // 1. Bare OpenRouter rerank config still enforces ZDR on the wire.
+    let bare_cfg = RerankerConfig::new(base.clone(), "qwen/qwen3-reranker-8b".into(), "k".into());
+    let bare_rr = ApiReranker::new_with_client_and_batch(bare_cfg, client.clone(), 20).unwrap();
+    bare_rr.rerank("q", &["doc".to_string()]).await.unwrap();
+    let sent_bare: serde_json::Value = serde_json::from_str(&bodies.lock().unwrap()[0]).unwrap();
+    assert_eq!(
+        sent_bare["provider"],
+        serde_json::json!({"zdr": true, "data_collection": "deny"})
+    );
+
+    // 2. Custom OpenRouter prefs merge while preserving ZDR.
+    let merged_cfg = RerankerConfig::new(base, "qwen/qwen3-reranker-8b".into(), "k".into())
+        .with_openrouter_provider(Some(serde_json::json!({"ignore": ["Nebius"]})));
+    let merged_rr = ApiReranker::new_with_client_and_batch(merged_cfg, client, 20).unwrap();
+    merged_rr.rerank("q", &["doc".to_string()]).await.unwrap();
+    let sent_merged: serde_json::Value = serde_json::from_str(&bodies.lock().unwrap()[1]).unwrap();
+    assert_eq!(
+        sent_merged["provider"],
+        serde_json::json!({"zdr": true, "data_collection": "deny", "ignore": ["Nebius"]})
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn non_openrouter_reranker_never_leaks_provider() {
+    let (addr, bodies, server) = spawn_capture_rerank_server().await;
+    let base = format!("http://{addr}/v1");
+    let cfg = RerankerConfig::new(base, "BAAI/bge-reranker-v2-m3".into(), "k".into())
+        .with_openrouter_provider(Some(serde_json::json!({"zdr": true, "ignore": ["Nebius"]})));
+    let rr = ApiReranker::new_with_max_rerank_batch(cfg, 20).unwrap();
+    rr.rerank("q", &["doc".to_string()]).await.unwrap();
+    let sent: serde_json::Value = serde_json::from_str(&bodies.lock().unwrap()[0]).unwrap();
+    assert!(sent.get("provider").is_none(), "leaked provider: {sent}");
+    server.abort();
+}
+
+#[test]
+fn openrouter_reranker_fails_closed_when_zdr_false_unless_overridden() {
+    let cfg = RerankerConfig::new(
+        "https://openrouter.ai/api/v1".into(),
+        "qwen/qwen3-reranker-8b".into(),
+        "k".into(),
+    )
+    .with_openrouter_provider(Some(serde_json::json!({"zdr": false})));
+    assert!(ApiReranker::new_with_max_rerank_batch(cfg.clone(), 20).is_err());
+
+    let allowed = ApiReranker::new_with_max_rerank_batch(cfg.with_allow_non_zdr(true), 20).unwrap();
+    assert_eq!(
+        allowed.openrouter_provider,
+        Some(serde_json::json!({"zdr": false, "data_collection": "deny"}))
+    );
+}
+
+#[test]
+fn reranker_from_env_merges_openrouter_provider_json_and_gates_non_openrouter() {
+    run_env_test(
+        "retrieval::reranker::tests::reranker_from_env_openrouter_probe",
+        &[
+            ("RERANKER_MODEL_BASE_URL", Some("https://openrouter.ai/api/v1")),
+            ("RERANKER_MODEL_ID", Some("qwen/qwen3-reranker-8b")),
+            ("RERANKER_MODEL_API_KEY", Some("k")),
+            (
+                "RERANKER_MODEL_PROVIDER_JSON",
+                Some(r#"{"order":["Together"]}"#),
+            ),
+            (
+                "VERA_OPENROUTER_PROVIDER_JSON",
+                Some(r#"{"ignore":["Nebius"]}"#),
+            ),
+            ("VERA_OPENROUTER_ALLOW_NON_ZDR", None),
+        ],
+    );
+    run_env_test(
+        "retrieval::reranker::tests::reranker_from_env_non_openrouter_probe",
+        &[
+            ("RERANKER_MODEL_BASE_URL", Some("https://api.siliconflow.com/v1")),
+            ("RERANKER_MODEL_ID", Some("Qwen/Qwen3-Reranker-8B")),
+            ("RERANKER_MODEL_API_KEY", Some("k")),
+            ("RERANKER_MODEL_PROVIDER_JSON", None),
+            (
+                "VERA_OPENROUTER_PROVIDER_JSON",
+                Some(r#"{"ignore":["Nebius"]}"#),
+            ),
+            ("VERA_OPENROUTER_ALLOW_NON_ZDR", None),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "driven by reranker_from_env_merges_openrouter_provider_json_and_gates_non_openrouter"]
+fn reranker_from_env_openrouter_probe() {
+    let cfg = RerankerConfig::from_env().unwrap();
+    assert_eq!(
+        cfg.openrouter_provider,
+        Some(serde_json::json!({
+            "zdr": true,
+            "data_collection": "deny",
+            "order": ["Together"],
+            "ignore": ["Nebius"]
+        }))
+    );
+}
+
+#[test]
+#[ignore = "driven by reranker_from_env_merges_openrouter_provider_json_and_gates_non_openrouter"]
+fn reranker_from_env_non_openrouter_probe() {
+    let cfg = RerankerConfig::from_env().unwrap();
+    assert_eq!(cfg.openrouter_provider, None);
 }

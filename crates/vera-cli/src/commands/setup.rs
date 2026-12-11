@@ -122,6 +122,7 @@ pub fn run(
             "EMBEDDING_MODEL_BASE_URL",
             "EMBEDDING_MODEL_ID",
             "EMBEDDING_MODEL_API_KEY",
+            vera_core::openrouter::EMBEDDING_PROVIDER_ENV,
         )
         .context("API mode needs endpoint credentials and no terminal is available for prompts")?;
     }
@@ -292,11 +293,13 @@ fn configure_backend_with_api_setup(
                         "EMBEDDING_MODEL_BASE_URL",
                         "EMBEDDING_MODEL_ID",
                         "EMBEDDING_MODEL_API_KEY",
+                        vera_core::openrouter::EMBEDDING_PROVIDER_ENV,
                     )?,
                     read_optional_api_env(
                         "RERANKER_MODEL_BASE_URL",
                         "RERANKER_MODEL_ID",
                         "RERANKER_MODEL_API_KEY",
+                        vera_core::openrouter::RERANKER_PROVIDER_ENV,
                     )?,
                 ),
             };
@@ -735,6 +738,7 @@ fn prompt_api_setup() -> anyhow::Result<(ApiSetupInput, Option<ApiSetupInput>)> 
         base_url: embedding_base_url,
         model_id: embedding_model,
         api_key: embedding_api_key.clone(),
+        provider: None,
     };
 
     // Reranker (optional)
@@ -770,6 +774,7 @@ fn prompt_api_setup() -> anyhow::Result<(ApiSetupInput, Option<ApiSetupInput>)> 
             base_url: reranker_base_url,
             model_id: reranker_model,
             api_key: reranker_api_key,
+            provider: None,
         })
     } else {
         None
@@ -807,7 +812,10 @@ fn read_required_api_env(
     base_key: &str,
     model_key: &str,
     api_key_key: &str,
+    provider_key: &str,
 ) -> anyhow::Result<ApiSetupInput> {
+    let provider =
+        vera_core::openrouter::parse_provider_json(read_api_env_var(provider_key), provider_key)?;
     Ok(ApiSetupInput {
         base_url: read_api_env_var(base_key).with_context(|| {
             format!("{base_key} must be set and non-empty for `vera setup --api`")
@@ -818,6 +826,7 @@ fn read_required_api_env(
         api_key: read_api_env_var(api_key_key).with_context(|| {
             format!("{api_key_key} must be set and non-empty for `vera setup --api`")
         })?,
+        provider,
     })
 }
 
@@ -825,16 +834,20 @@ fn read_optional_api_env(
     base_key: &str,
     model_key: &str,
     api_key_key: &str,
+    provider_key: &str,
 ) -> anyhow::Result<Option<ApiSetupInput>> {
     let base = read_api_env_var(base_key);
     let model = read_api_env_var(model_key);
     let api_key = read_api_env_var(api_key_key);
+    let provider =
+        vera_core::openrouter::parse_provider_json(read_api_env_var(provider_key), provider_key)?;
 
     match (base, model, api_key) {
         (Some(base_url), Some(model_id), Some(api_key)) => Ok(Some(ApiSetupInput {
             base_url,
             model_id,
             api_key,
+            provider,
         })),
         (None, None, None) => Ok(None),
         _ => bail!(

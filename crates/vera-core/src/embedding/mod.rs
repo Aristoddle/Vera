@@ -10,9 +10,10 @@
 mod provider;
 
 pub(crate) use provider::embed_chunks_concurrent_with_progress_and_cancellation;
+pub use crate::openrouter::OPENROUTER_PROVIDER_ENV;
 pub use provider::{
     CachedEmbeddingProvider, EmbeddingError, EmbeddingProvider, EmbeddingProviderConfig,
-    OpenAiProvider, embed_chunks_concurrent,
+    OpenAiProvider, RetryPolicy, embed_chunks_concurrent,
 };
 
 pub mod dynamic;

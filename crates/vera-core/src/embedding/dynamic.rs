@@ -29,6 +29,19 @@ pub enum DynamicProvider {
     Stub(tests::StubProvider),
 }
 
+impl DynamicProvider {
+    /// Opt an API provider into the time-budgeted indexing retry policy
+    /// (`RetryPolicy::indexing_from_env`), so a long `vera index` / `vera
+    /// update` waits out provider rate limits instead of discarding the build.
+    /// Local providers have no network retries and are returned unchanged.
+    pub fn with_indexing_retry_policy(mut self) -> Self {
+        if let Self::Api(p) = &mut self {
+            p.enable_indexing_retry_policy();
+        }
+        self
+    }
+}
+
 impl EmbeddingProvider for DynamicProvider {
     async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
         match self {
