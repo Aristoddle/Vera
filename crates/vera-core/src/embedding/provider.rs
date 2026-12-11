@@ -210,18 +210,26 @@ impl RetryPolicy {
     }
 
     fn indexing_from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
-        // A non-negative finite number, or the default (with a warning when
-        // the variable is set but unparseable).
-        let number = |key: &str, default: f64| -> f64 {
+        // A non-negative finite duration representable by `Duration`, or the
+        // default (with a warning when set but unparseable or out of range).
+        let duration = |key: &str, divisor: f64, default: Duration| -> Duration {
             match lookup(key)
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
             {
                 None => default,
-                Some(v) => match v.parse::<f64>() {
-                    Ok(n) if n.is_finite() && n >= 0.0 => n,
-                    _ => {
-                        warn!(key, value = %v, "ignoring unparseable retry setting");
+                Some(v) => match v
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(|n| Duration::try_from_secs_f64(n / divisor).ok())
+                {
+                    Some(d) => d,
+                    None => {
+                        warn!(
+                            key,
+                            value = %v,
+                            "ignoring unparseable or out-of-range retry setting"
+                        );
                         default
                     }
                 },
@@ -231,22 +239,15 @@ impl RetryPolicy {
         let retry_timeouts = !lookup("VERA_EMBED_RETRY_TIMEOUTS")
             .is_some_and(|v| matches!(v.trim(), "0" | "false" | "no" | "off"));
         Self {
-            budget: Duration::from_secs_f64(number(
+            budget: duration(
                 "VERA_EMBED_RETRY_BUDGET_SECS",
-                Self::DEFAULT_INDEXING_BUDGET.as_secs_f64(),
-            )),
-            base_delay: Duration::from_secs_f64(
-                number(
-                    "VERA_EMBED_RETRY_BASE_MS",
-                    defaults.base_delay.as_secs_f64() * 1000.0,
-                ) / 1000.0,
-            )
-            .max(Duration::from_millis(1)),
-            max_delay: Duration::from_secs_f64(number(
-                "VERA_EMBED_RETRY_MAX_DELAY_SECS",
-                defaults.max_delay.as_secs_f64(),
-            ))
-            .max(Duration::from_millis(1)),
+                1.0,
+                Self::DEFAULT_INDEXING_BUDGET,
+            ),
+            base_delay: duration("VERA_EMBED_RETRY_BASE_MS", 1000.0, defaults.base_delay)
+                .max(Duration::from_millis(1)),
+            max_delay: duration("VERA_EMBED_RETRY_MAX_DELAY_SECS", 1.0, defaults.max_delay)
+                .max(Duration::from_millis(1)),
             retry_timeouts,
         }
     }
@@ -319,12 +320,12 @@ fn parse_retry_after(
         && ms.is_finite()
         && ms >= 0.0
     {
-        return Some(Duration::from_secs_f64(ms / 1000.0));
+        return Duration::try_from_secs_f64(ms / 1000.0).ok();
     }
     if let Some(value) = get("retry-after") {
         if let Ok(secs) = value.parse::<f64>() {
             if secs.is_finite() && secs >= 0.0 {
-                return Some(Duration::from_secs_f64(secs));
+                return Duration::try_from_secs_f64(secs).ok();
             }
         } else if let Ok(when) = httpdate::parse_http_date(value) {
             return Some(when.duration_since(now).unwrap_or(Duration::ZERO));
@@ -333,7 +334,7 @@ fn parse_retry_after(
     if let Some(reset_ms) = get("x-ratelimit-reset").and_then(|v| v.parse::<u64>().ok())
         && reset_ms > 1_000_000_000_000
     {
-        let when = std::time::UNIX_EPOCH + Duration::from_millis(reset_ms);
+        let when = std::time::UNIX_EPOCH.checked_add(Duration::from_millis(reset_ms))?;
         return Some(when.duration_since(now).unwrap_or(Duration::ZERO));
     }
     None
@@ -350,7 +351,7 @@ fn retry_after_from_body(text: &str) -> Option<Duration> {
     let secs = secs
         .as_f64()
         .or_else(|| secs.as_str().and_then(|s| s.trim().parse().ok()))?;
-    (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs))
+    Duration::try_from_secs_f64(secs).ok()
 }
 
 /// OpenRouter relayed-body helper lives in `crate::openrouter`.
@@ -2680,6 +2681,48 @@ mod tests {
             None
         );
         assert_eq!(retry_after_from_body("not json"), None);
+    }
+
+    #[test]
+    fn retry_duration_overflow_falls_back_without_panicking() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let defaults = RetryPolicy::default();
+        for raw in ["1e300", "1e308"] {
+            let env = |k: &str| {
+                matches!(
+                    k,
+                    "VERA_EMBED_RETRY_BUDGET_SECS"
+                        | "VERA_EMBED_RETRY_BASE_MS"
+                        | "VERA_EMBED_RETRY_MAX_DELAY_SECS"
+                )
+                .then(|| raw.to_string())
+            };
+            let policy = RetryPolicy::indexing_from_lookup(env);
+            assert_eq!(policy.budget, RetryPolicy::DEFAULT_INDEXING_BUDGET);
+            assert_eq!(policy.base_delay, defaults.base_delay);
+            assert_eq!(policy.max_delay, defaults.max_delay);
+        }
+
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let mut retry_after = HeaderMap::new();
+        retry_after.insert("retry-after", HeaderValue::from_static("1e300"));
+        assert_eq!(parse_retry_after(&retry_after, now), None);
+
+        let mut retry_after_ms = HeaderMap::new();
+        retry_after_ms.insert("retry-after-ms", HeaderValue::from_static("1e300"));
+        assert_eq!(parse_retry_after(&retry_after_ms, now), None);
+
+        assert_eq!(
+            retry_after_from_body(r#"{"error":{"metadata":{"retry_after_seconds":1e300}}}"#),
+            None
+        );
+
+        let mut reset = HeaderMap::new();
+        reset.insert(
+            "x-ratelimit-reset",
+            HeaderValue::from_static("18446744073709551615"),
+        );
+        let _ = parse_retry_after(&reset, now);
     }
 
     #[test]

@@ -113,8 +113,9 @@ pub fn merge_provider_objects(base: Option<Value>, overlay: Option<Value>) -> Re
 
 /// Read and merge `<endpoint>_PROVIDER_JSON` and `VERA_OPENROUTER_PROVIDER_JSON`.
 ///
-/// Validates both variables whenever set so malformed JSON fails at startup
-/// even before a request is sent.
+/// `VERA_OPENROUTER_PROVIDER_JSON` (global) overrides `<endpoint>_PROVIDER_JSON`
+/// on key collisions. Validates both variables whenever set so malformed JSON
+/// fails at startup even before a request is sent.
 pub fn provider_from_env(endpoint_env_var: &str) -> Result<Option<Value>> {
     let endpoint = parse_provider_json(std::env::var(endpoint_env_var).ok(), endpoint_env_var)?;
     let global = parse_provider_json(
@@ -188,7 +189,7 @@ mod tests {
             "https://my-resource.openai.azure.com/openai/v1"
         ));
         assert!(!is_openrouter_base_url("http://127.0.0.1:1235/v1"));
-        assert!(!is_openrouter_base_url("http://100.102.145.11:1235/v1"));
+        assert!(!is_openrouter_base_url("http://100.64.0.1:1235/v1"));
         assert!(!is_openrouter_base_url("https://evil.example/openrouter.ai/v1"));
         assert!(!is_openrouter_base_url("https://openrouter.ai.evil.com/api/v1"));
         assert!(!is_openrouter_base_url(""));
@@ -251,7 +252,7 @@ mod tests {
             "https://api.openai.com/v1",
             "https://my-foundry.cognitiveservices.azure.com/openai/v1",
             "http://127.0.0.1:1235/v1",
-            "http://100.102.145.11:1235/v1",
+            "http://100.64.0.1:1235/v1",
         ] {
             assert_eq!(
                 resolve_openrouter_provider(url, Some(&overlay), false).unwrap(),
