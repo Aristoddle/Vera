@@ -2,8 +2,9 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
@@ -120,6 +121,41 @@ fn write_window_corpus(dir: &Path, file_count: usize) {
             format!("fn item_{index}() {{}}\n"),
         )
         .unwrap();
+    }
+}
+
+/// Process-unique temp root for the build-lock tests.
+///
+/// `tempfile` already makes each `TempDir` unique, but these tests touch
+/// sibling paths (`<repo>/.vera.index.lock`, `.vera.build`) that must never
+/// coincide with another test in this process. Deriving the root from the pid
+/// and a process-wide counter makes that explicit, so a same-path flock
+/// collision cannot arise from test reuse even if a temp backend hands out a
+/// repeated directory.
+fn test_temp_root() -> TempDir {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    tempfile::Builder::new()
+        .prefix(&format!("vera-test-{}-{unique}-", std::process::id()))
+        .tempdir()
+        .expect("create process-unique temp root")
+}
+
+/// Wait until `path` exists, up to `timeout`.
+///
+/// The indexing pipeline opens its staging stores on a worker thread that can
+/// lag the first embedding call, so a test must not assert on staging files
+/// immediately after a provider notification.
+fn wait_for_path(path: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if path.exists() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -739,7 +775,7 @@ impl EmbeddingProvider for ReleaseAfterProvider {
 
 #[test]
 fn index_build_lock_is_exclusive_and_released_when_dropped() {
-    let dir = TempDir::new().unwrap();
+    let dir = test_temp_root();
     let idx_dir = index_dir(dir.path());
 
     let first = IndexBuildLock::acquire(&idx_dir).expect("first build should acquire the lock");
@@ -803,9 +839,9 @@ fn index_lock_file_is_an_index_artifact_for_the_watcher() {
 
 #[tokio::test]
 async fn concurrent_build_through_symlink_fails_fast_and_preserves_staging() {
-    let repo = TempDir::new().unwrap();
+    let repo = test_temp_root();
     write_window_corpus(repo.path(), 3);
-    let outside = TempDir::new().unwrap();
+    let outside = test_temp_root();
     std::os::unix::fs::symlink(repo.path(), outside.path().join("alias")).unwrap();
 
     let started = Arc::new(tokio::sync::Notify::new());
@@ -841,13 +877,21 @@ async fn concurrent_build_through_symlink_fails_fast_and_preserves_staging() {
         "first build should have created staging"
     );
 
+    // The store worker opens staging metadata.db on its own thread and can
+    // lag the first embedding call, so wait for it instead of asserting
+    // immediately: a bare exists() here races the build task.
+    assert!(
+        wait_for_path(&build_dir.join("metadata.db"), Duration::from_secs(60)),
+        "first build should have opened staging metadata.db in {}",
+        build_dir.display()
+    );
+
     // Canary: if a concurrent build removes/recreates `.vera.build`, this
     // file disappears. The original staging files must still be in place too.
     // We deliberately don't snapshot the exact file list: the first build's own
     // SQLite journal can appear/disappear underneath us without the second
     // build touching anything.
     fs::write(build_dir.join(".concurrency-canary"), "keep me").unwrap();
-    assert!(build_dir.join("metadata.db").exists());
 
     // Second build through a symlink to the same canonical repo must fail fast
     // before touching staging or the live index.
