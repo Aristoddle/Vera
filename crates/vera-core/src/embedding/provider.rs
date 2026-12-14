@@ -1108,6 +1108,7 @@ fn context_size_info(error: &EmbeddingError) -> Option<ContextSizeInfo> {
         && !lower.contains("too large to process")
         && !lower.contains("max allowed tokens per submitted batch")
         && !lower.contains("maximum input length")
+        && !lower.contains("maximum context length")
         && !lower.contains("exceeds model maximum")
         && !lower.contains("input length")
     {
@@ -1136,9 +1137,11 @@ fn context_size_info(error: &EmbeddingError) -> Option<ContextSizeInfo> {
         .get_or_init(|| Regex::new(r"max allowed tokens per submitted batch is (\d+)").unwrap());
     let batch_tokens_re =
         BATCH_TOKENS_RE.get_or_init(|| Regex::new(r"your batch has (\d+) tokens?").unwrap());
-    // OpenAI: `Invalid 'input[3]': maximum input length is 8192 tokens.`
-    let max_input_length_re =
-        MAX_INPUT_LENGTH_RE.get_or_init(|| Regex::new(r"maximum input length is (\d+)").unwrap());
+    // OpenAI-compatible endpoints emit both phrasings for the same limit:
+    //   `Invalid 'input[3]': maximum input length is 8192 tokens.`   (embeddings)
+    //   `This model's maximum context length is 8192 tokens`         (completions-shaped)
+    let max_input_length_re = MAX_INPUT_LENGTH_RE
+        .get_or_init(|| Regex::new(r"maximum (?:input|context) length is (\d+)").unwrap());
     let model_maximum_re =
         MODEL_MAXIMUM_RE.get_or_init(|| Regex::new(r"model maximum (\d+)").unwrap());
     let input_length_re =
@@ -2371,6 +2374,32 @@ mod tests {
         assert_eq!(info.max_tokens, 120000);
         assert_eq!(info.input_tokens, Some(124417));
         assert!(is_context_size_error(&err));
+    }
+
+    #[test]
+    fn context_size_info_parses_maximum_context_length_phrasing() {
+        // Some OpenAI-compatible endpoints (seen on Azure OpenAI
+        // text-embedding-3-large) phrase the limit as "maximum context
+        // length". Without the gate, truncate-and-retry never engages and an
+        // index build aborts on the first oversized chunk. 8191 (not 8192) so
+        // the assertion cannot pass on the fallback default.
+        let err = EmbeddingError::ApiError {
+            status: 400,
+            message: "This model's maximum context length is 8191 tokens".to_string(),
+        };
+        assert!(is_context_size_error(&err));
+        let info = context_size_info(&err).expect("should recognize max context length error");
+        assert_eq!(info.max_tokens, 8191);
+    }
+
+    #[test]
+    fn context_size_info_ignores_unrelated_400() {
+        let err = EmbeddingError::ApiError {
+            status: 400,
+            message: "invalid model id".to_string(),
+        };
+        assert!(!is_context_size_error(&err));
+        assert!(context_size_info(&err).is_none());
     }
 
     #[test]
