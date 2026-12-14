@@ -54,6 +54,11 @@ pub struct BinaryVersionStatus {
 
 impl BinaryVersionStatus {
     pub fn update_available(&self) -> bool {
+        // Fork builds never take an upstream release as an update: doctor
+        // must not warn and `vera upgrade` must not replace the fork.
+        if is_fork_build(self.current_version) {
+            return false;
+        }
         self.latest_version
             .as_deref()
             .is_some_and(|latest| is_newer(latest, self.current_version))
@@ -270,7 +275,7 @@ fn check_binary_staleness() {
 /// would fire forever, and its recommended `vera upgrade` would replace the
 /// fork with an upstream build. `VERA_NO_UPDATE_CHECK` stays the universal
 /// kill switch.
-fn is_fork_build(version: &str) -> bool {
+pub(crate) fn is_fork_build(version: &str) -> bool {
     version.contains("-aristoddle")
 }
 
@@ -636,6 +641,19 @@ mod tests {
         assert!(is_fork_build("0.12.16-aristoddle.5"));
         assert!(!is_fork_build("2.5.0"));
         assert!(!is_fork_build("2.6.0-rc.1"));
+    }
+
+    #[test]
+    fn fork_build_status_never_reports_an_upstream_update() {
+        let status = BinaryVersionStatus {
+            current_version: "2.5.0-aristoddle.1",
+            latest_version: Some("2.5.0".to_string()),
+            install_method: Some("npm".to_string()),
+            install_method_source: InstallMethodSource::Provenance,
+            detected_install_methods: vec!["npm".to_string()],
+            source: VersionCheckSource::Live,
+        };
+        assert!(!status.update_available());
     }
 
     #[test]

@@ -792,6 +792,10 @@ fn wrap_onnx_session_probe(result: anyhow::Result<()>) -> anyhow::Result<()> {
 
 fn version_check(status: &update_check::BinaryVersionStatus) -> DoctorCheck {
     let detail = match status.latest_version.as_deref() {
+        Some(latest) if crate::update_check::is_fork_build(status.current_version) => format!(
+            "fork build v{} (upstream latest: v{latest}); update via the fork installer, not `vera upgrade`",
+            status.current_version
+        ),
         Some(latest) if status.update_available() => match status.source {
             VersionCheckSource::Live => format!(
                 "v{latest} available (current: v{}; update: `{}`)",
