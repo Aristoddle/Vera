@@ -274,7 +274,10 @@ fn should_print_binary_hint(stderr_is_terminal: bool) -> bool {
 
 fn check_binary_staleness() {
     use std::io::IsTerminal;
-    if !should_print_binary_hint(std::io::stderr().is_terminal()) || is_ci_env() {
+    if is_fork_build(CURRENT_VERSION)
+        || !should_print_binary_hint(std::io::stderr().is_terminal())
+        || is_ci_env()
+    {
         return;
     }
     let now = SystemTime::now()
@@ -289,6 +292,16 @@ fn check_binary_staleness() {
     {
         print_binary_nudge(latest, &status);
     }
+}
+
+/// Fork lineage guard (Aristoddle): a fork build like `2.5.0-aristoddle.1`
+/// must not be compared against upstream's release feed. Semver orders the
+/// pre-release suffix *below* the matching upstream release, so the nudge
+/// would fire forever, and its recommended `vera upgrade` would replace the
+/// fork with an upstream build. `VERA_NO_UPDATE_CHECK` stays the universal
+/// kill switch.
+fn is_fork_build(version: &str) -> bool {
+    version.contains("-aristoddle")
 }
 
 fn print_binary_nudge(latest: &str, status: &BinaryVersionStatus) {
@@ -736,6 +749,14 @@ fn save_cache(path: &Path, cache: &UpdateCache) -> Option<()> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn fork_builds_opt_out_of_upstream_staleness_nudge() {
+        assert!(is_fork_build("2.5.0-aristoddle.1"));
+        assert!(is_fork_build("0.12.16-aristoddle.5"));
+        assert!(!is_fork_build("2.5.0"));
+        assert!(!is_fork_build("2.6.0-rc.1"));
+    }
 
     #[test]
     fn is_newer_works() {
