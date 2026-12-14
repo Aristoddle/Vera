@@ -516,6 +516,7 @@ fn rerank_request_serializes_top_n_for_non_voyage() {
         top: TopLimit::TopN { top_n: 5 },
         return_documents: Some(false),
         instruction: None,
+        provider: None,
     };
     let json = serde_json::to_value(&body).unwrap();
     assert_eq!(json["top_n"], serde_json::json!(5));
@@ -535,6 +536,7 @@ fn rerank_request_serializes_top_k_for_voyage() {
         top: TopLimit::TopK { top_k: 5 },
         return_documents: Some(false),
         instruction: None,
+        provider: None,
     };
     let json = serde_json::to_value(&body).unwrap();
     assert_eq!(json["top_k"], serde_json::json!(5));
@@ -2045,4 +2047,36 @@ mod protocol_wire_tests {
         assert_eq!(scores.len(), 1);
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
+}
+
+#[test]
+fn rerank_request_omits_provider_unless_configured() {
+    let docs = vec!["a"];
+    let body = RerankRequest {
+        model: "qwen/qwen3-reranker-8b",
+        query: "q",
+        documents: &docs,
+        top: TopLimit::TopN { top_n: 1 },
+        return_documents: None,
+        instruction: None,
+        provider: None,
+    };
+    let json = serde_json::to_value(&body).unwrap();
+    assert!(
+        json.get("provider").is_none(),
+        "no provider by default: {json}"
+    );
+
+    let prefs = serde_json::json!({"sort": "price"});
+    let body = RerankRequest {
+        model: "qwen/qwen3-reranker-8b",
+        query: "q",
+        documents: &docs,
+        top: TopLimit::TopN { top_n: 1 },
+        return_documents: None,
+        instruction: None,
+        provider: Some(&prefs),
+    };
+    let json = serde_json::to_value(&body).unwrap();
+    assert_eq!(json["provider"], prefs);
 }

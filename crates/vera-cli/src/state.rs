@@ -33,6 +33,10 @@ pub struct StoredConfig {
 pub struct ApiEndpointConfig {
     pub base_url: String,
     pub model_id: String,
+    /// Optional OpenRouter `provider` routing object (fork). Persisted so an
+    /// unrelated `vera setup` run or a new shell keeps the routing choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -145,14 +149,29 @@ pub fn save_api_setup(
     let mut secrets = load_saved_secrets()?;
     config.backend = Some(vera_core::config::InferenceBackend::Api);
     config.local_mode = Some(false);
+    let embedding_provider = endpoint_provider(
+        &embedding.base_url,
+        vera_core::openrouter::EMBEDDING_PROVIDER_ENV,
+        config.embedding_api.as_ref(),
+    )?;
+    let reranker_provider = match reranker {
+        Some(cfg) => endpoint_provider(
+            &cfg.base_url,
+            vera_core::openrouter::RERANKER_PROVIDER_ENV,
+            config.reranker_api.as_ref(),
+        )?,
+        None => None,
+    };
     config.embedding_api = Some(ApiEndpointConfig {
         base_url: embedding.base_url.clone(),
         model_id: embedding.model_id.clone(),
+        provider: embedding_provider,
     });
     config.core_config = Some(runtime.clone());
     config.reranker_api = reranker.map(|cfg| ApiEndpointConfig {
         base_url: cfg.base_url.clone(),
         model_id: cfg.model_id.clone(),
+        provider: reranker_provider,
     });
     save_config(&config)?;
 
@@ -223,6 +242,33 @@ pub fn apply_saved_env_force() -> Result<()> {
     apply_saved_env_impl(true)
 }
 
+/// Provider routing object to persist for an endpoint: the per-endpoint env
+/// value when set, otherwise the previously saved value for the same base URL.
+/// Only OpenRouter hosts keep one. Cost optimized routing; no zdr requirement:
+/// nothing is added beyond what the operator configured.
+fn endpoint_provider(
+    base_url: &str,
+    env_key: &str,
+    previous: Option<&ApiEndpointConfig>,
+) -> Result<Option<serde_json::Value>> {
+    let from_env = vera_core::openrouter::parse_provider_json(
+        std::env::var(env_key).ok().as_deref(),
+        env_key,
+    )?;
+    let configured = from_env.or_else(|| {
+        previous
+            .filter(|prev| prev.base_url == base_url)
+            .and_then(|prev| prev.provider.clone())
+    });
+    Ok(vera_core::openrouter::provider_for_endpoint(
+        base_url, configured,
+    ))
+}
+
+fn provider_env_value(provider: Option<&serde_json::Value>) -> Option<String> {
+    provider.map(|value| value.to_string())
+}
+
 fn apply_saved_env_impl(force: bool) -> Result<()> {
     let config = load_saved_config()?;
     let secrets = load_saved_secrets()?;
@@ -242,6 +288,28 @@ fn apply_saved_env_impl(force: bool) -> Result<()> {
         set_env_value("EMBEDDING_MODEL_BASE_URL", &embedding.base_url, force);
         set_env_value("EMBEDDING_MODEL_ID", &embedding.model_id, force);
     }
+    set_optional_env_value(
+        vera_core::openrouter::EMBEDDING_PROVIDER_ENV,
+        provider_env_value(
+            config
+                .embedding_api
+                .as_ref()
+                .and_then(|e| e.provider.as_ref()),
+        )
+        .as_deref(),
+        force,
+    );
+    set_optional_env_value(
+        vera_core::openrouter::RERANKER_PROVIDER_ENV,
+        provider_env_value(
+            config
+                .reranker_api
+                .as_ref()
+                .and_then(|e| e.provider.as_ref()),
+        )
+        .as_deref(),
+        force,
+    );
     if let Some(api_key) = secrets.embedding_api_key.as_deref() {
         set_env_value("EMBEDDING_MODEL_API_KEY", api_key, force);
     }
@@ -709,6 +777,9 @@ mod tests {
         "RERANKER_MODEL_BASE_URL",
         "RERANKER_MODEL_ID",
         "RERANKER_MODEL_API_KEY",
+        vera_core::openrouter::EMBEDDING_PROVIDER_ENV,
+        vera_core::openrouter::RERANKER_PROVIDER_ENV,
+        vera_core::openrouter::OPENROUTER_PROVIDER_ENV,
         vera_core::local_models::LOCAL_EMBEDDING_REPO_ENV,
         vera_core::local_models::LOCAL_EMBEDDING_DIR_ENV,
         vera_core::local_models::LOCAL_EMBEDDING_REVISION_ENV,
@@ -849,6 +920,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn openrouter_provider_is_persisted_and_survives_resave() {
+        let _guard = with_stored_config("{}");
+        let endpoint = ApiSetupInput {
+            base_url: "https://openrouter.ai/api/v1".into(),
+            model_id: "qwen/qwen3-embedding-8b".into(),
+            api_key: "embedding-key".into(),
+        };
+        let runtime = vera_core::config::VeraConfig::default();
+        set_process_env(
+            vera_core::openrouter::EMBEDDING_PROVIDER_ENV,
+            r#"{"sort":"price"}"#,
+        );
+        save_api_setup(&endpoint, None, &runtime).unwrap();
+        clear_process_env(vera_core::openrouter::EMBEDDING_PROVIDER_ENV);
+
+        // A later save without the env var keeps the saved routing choice.
+        save_api_setup(&endpoint, None, &runtime).unwrap();
+        let saved = load_saved_config().unwrap();
+        let provider = saved.embedding_api.unwrap().provider.unwrap();
+        assert_eq!(provider, serde_json::json!({"sort": "price"}));
+        assert!(provider.get("zdr").is_none(), "no zdr requirement is added");
+
+        apply_saved_env().unwrap();
+        assert_eq!(
+            std::env::var(vera_core::openrouter::EMBEDDING_PROVIDER_ENV).unwrap(),
+            r#"{"sort":"price"}"#
+        );
+    }
+
+    #[test]
+    fn non_openrouter_endpoint_never_persists_provider() {
+        let _guard = with_stored_config("{}");
+        let endpoint = ApiSetupInput {
+            base_url: "https://api.example.com/v1".into(),
+            model_id: "m".into(),
+            api_key: "k".into(),
+        };
+        set_process_env(
+            vera_core::openrouter::EMBEDDING_PROVIDER_ENV,
+            r#"{"sort":"price"}"#,
+        );
+        save_api_setup(&endpoint, None, &vera_core::config::VeraConfig::default()).unwrap();
+        clear_process_env(vera_core::openrouter::EMBEDDING_PROVIDER_ENV);
+        assert!(
+            load_saved_config()
+                .unwrap()
+                .embedding_api
+                .unwrap()
+                .provider
+                .is_none()
+        );
     }
 
     #[test]

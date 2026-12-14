@@ -166,6 +166,9 @@ pub struct EmbeddingProviderConfig {
     /// Optional prefix prepended to indexed passage text for asymmetric
     /// embedding models. Read from `EMBEDDING_DOCUMENT_PREFIX` env var.
     pub document_prefix: Option<String>,
+    /// Optional OpenRouter `provider` routing object (fork, opt-in). Only
+    /// ever set for an `openrouter.ai` base URL; see [`crate::openrouter`].
+    pub provider: Option<serde_json::Value>,
 }
 
 impl std::fmt::Debug for EmbeddingProviderConfig {
@@ -176,6 +179,7 @@ impl std::fmt::Debug for EmbeddingProviderConfig {
             .field("api_key", &"[REDACTED]")
             .field("timeout", &self.timeout)
             .field("max_retries", &self.max_retries)
+            .field("provider", &self.provider)
             .finish()
     }
 }
@@ -193,6 +197,7 @@ impl EmbeddingProviderConfig {
             max_retries: 3,
             query_prefix,
             document_prefix,
+            provider: None,
         }
     }
 
@@ -219,9 +224,14 @@ impl EmbeddingProviderConfig {
             .filter(|s| !s.is_empty())
             .or_else(|| default_document_prefix_for_model(&model_id));
 
+        let provider = crate::openrouter::provider_for_endpoint(
+            &base_url,
+            crate::openrouter::provider_from_env(crate::openrouter::EMBEDDING_PROVIDER_ENV)?,
+        );
         let mut config = Self::new(base_url, model_id, api_key);
         config.query_prefix = query_prefix;
         config.document_prefix = document_prefix;
+        config.provider = provider;
         Ok(config)
     }
 
@@ -252,9 +262,14 @@ impl EmbeddingProviderConfig {
             .filter(|s| !s.is_empty())
             .or_else(|| default_document_prefix_for_model(&model_id));
 
+        let provider = crate::openrouter::provider_for_endpoint(
+            &base_url,
+            crate::openrouter::provider_from_env(crate::openrouter::EMBEDDING_PROVIDER_ENV)?,
+        );
         let mut config = Self::new(base_url, model_id, api_key);
         config.query_prefix = query_prefix;
         config.document_prefix = document_prefix;
+        config.provider = provider;
         Ok(config)
     }
 
@@ -557,6 +572,7 @@ impl OpenAiProvider {
         let body = EmbeddingRequest {
             model: &self.config.model_id,
             input: texts,
+            provider: self.config.provider.as_ref(),
         };
 
         let mut last_err = None;
@@ -1663,6 +1679,9 @@ fn budget_after_prefix(max_chunk_bytes: usize, prefix_overhead: usize) -> usize 
 struct EmbeddingRequest<'a> {
     model: &'a str,
     input: &'a [String],
+    /// OpenRouter routing preferences; omitted unless configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<&'a serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -2518,6 +2537,7 @@ mod tests {
         let body = EmbeddingRequest {
             model: &provider.config.model_id,
             input: &texts,
+            provider: None,
         };
 
         let error = provider
@@ -2536,6 +2556,7 @@ mod tests {
         let body = EmbeddingRequest {
             model: &provider.config.model_id,
             input: &texts,
+            provider: None,
         };
 
         let error = provider
@@ -2727,5 +2748,34 @@ mod tests {
         assert_eq!(document_prefix_overhead(&provider), "Document: ".len());
         // A provider that takes the identity default reserves nothing.
         assert_eq!(document_prefix_overhead(&CancelThenSucceedProvider), 0);
+    }
+}
+
+#[cfg(test)]
+mod openrouter_provider_wire_tests {
+    use super::*;
+
+    #[test]
+    fn embedding_request_omits_provider_unless_configured() {
+        let input = vec!["x".to_string()];
+        let body = EmbeddingRequest {
+            model: "qwen/qwen3-embedding-8b",
+            input: &input,
+            provider: None,
+        };
+        let json = serde_json::to_value(&body).unwrap();
+        assert!(
+            json.get("provider").is_none(),
+            "no provider by default: {json}"
+        );
+
+        let prefs = serde_json::json!({"sort": "price"});
+        let body = EmbeddingRequest {
+            model: "qwen/qwen3-embedding-8b",
+            input: &input,
+            provider: Some(&prefs),
+        };
+        let json = serde_json::to_value(&body).unwrap();
+        assert_eq!(json["provider"], prefs);
     }
 }
