@@ -10,7 +10,7 @@ resolver = "2"
 
 [workspace.package]
 publish = false
-version = "1.4.0"
+version = "2.5.0-aristoddle.1"
 edition = "2024"
 license = "MIT"
 rust-version = "1.92"
