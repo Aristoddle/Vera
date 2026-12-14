@@ -162,6 +162,9 @@ pub struct RerankerConfig {
     timeout_overridden: bool,
     max_retries_overridden: bool,
     rate_limit_wait_cap_overridden: bool,
+    /// Optional OpenRouter `provider` routing object (fork, opt-in). Only
+    /// ever set for an `openrouter.ai` base URL; see [`crate::openrouter`].
+    pub provider: Option<serde_json::Value>,
 }
 
 impl std::fmt::Debug for RerankerConfig {
@@ -173,6 +176,7 @@ impl std::fmt::Debug for RerankerConfig {
             .field("timeout", &self.timeout)
             .field("max_retries", &self.max_retries)
             .field("rate_limit_wait_cap", &self.rate_limit_wait_cap)
+            .field("provider", &self.provider)
             .finish()
     }
 }
@@ -190,6 +194,7 @@ impl RerankerConfig {
             timeout_overridden: false,
             max_retries_overridden: false,
             rate_limit_wait_cap_overridden: false,
+            provider: None,
         }
     }
 
@@ -206,7 +211,12 @@ impl RerankerConfig {
         let api_key =
             std::env::var("RERANKER_MODEL_API_KEY").context("RERANKER_MODEL_API_KEY not set")?;
 
+        let provider = crate::openrouter::provider_for_endpoint(
+            &base_url,
+            crate::openrouter::provider_from_env(crate::openrouter::RERANKER_PROVIDER_ENV)?,
+        );
         let mut config = Self::new(base_url, model_id, api_key);
+        config.provider = provider;
         if let Some(secs) = std::env::var("VERA_RERANK_RATE_LIMIT_WAIT_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -375,6 +385,7 @@ impl ApiReranker {
             top,
             return_documents: self.return_documents,
             instruction,
+            provider: self.config.provider.as_ref(),
         };
 
         let mut last_err = None;
@@ -835,6 +846,8 @@ struct RerankRequest<'a> {
     top: TopLimit,
     return_documents: Option<bool>,
     instruction: Option<Instruction<'a>>,
+    /// OpenRouter routing preferences; omitted unless configured.
+    provider: Option<&'a serde_json::Value>,
 }
 
 struct Instruction<'a> {
@@ -855,6 +868,9 @@ impl<'a> serde::Serialize for RerankRequest<'a> {
         if self.instruction.is_some() {
             len += 1;
         }
+        if self.provider.is_some() {
+            len += 1;
+        }
         let mut map = serializer.serialize_map(Some(len))?;
         map.serialize_entry("model", self.model)?;
         map.serialize_entry("query", self.query)?;
@@ -868,6 +884,9 @@ impl<'a> serde::Serialize for RerankRequest<'a> {
         }
         if let Some(instr) = &self.instruction {
             map.serialize_entry(instr.field, instr.value)?;
+        }
+        if let Some(provider) = self.provider {
+            map.serialize_entry("provider", provider)?;
         }
         map.end()
     }

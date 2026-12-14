@@ -46,6 +46,7 @@ pub mod types;
 pub mod config;
 
 pub mod local_models;
+pub mod openrouter;
 
 /// Index statistics collection.
 pub mod stats;

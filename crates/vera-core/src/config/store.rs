@@ -44,6 +44,10 @@ pub struct StoredConfig {
 pub struct ApiEndpointConfig {
     pub base_url: String,
     pub model_id: String,
+    /// Optional OpenRouter `provider` routing object (fork). Persisted so an
+    /// unrelated `vera setup` run or a new shell keeps the routing choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -406,6 +410,27 @@ pub fn save_runtime_config(config: &VeraConfig) -> Result<()> {
     })
 }
 
+/// Provider routing object to persist for an endpoint: the per-endpoint env
+/// value when set, otherwise the previously saved value for the same base URL.
+/// Only OpenRouter hosts keep one. Cost optimized routing; no zdr requirement:
+/// nothing is added beyond what the operator configured.
+fn endpoint_provider(
+    base_url: &str,
+    env_key: &str,
+    previous: Option<&ApiEndpointConfig>,
+) -> Result<Option<serde_json::Value>> {
+    let from_env =
+        crate::openrouter::parse_provider_json(std::env::var(env_key).ok().as_deref(), env_key)?;
+    let configured = from_env.or_else(|| {
+        previous
+            .filter(|prev| prev.base_url == base_url)
+            .and_then(|prev| prev.provider.clone())
+    });
+    Ok(crate::openrouter::provider_for_endpoint(
+        base_url, configured,
+    ))
+}
+
 /// Persist API setup atomically: write `credentials.json` (with origin bindings)
 /// BEFORE `config.json` so a failed secret write can never leave `config.json`
 /// pointing a new endpoint at stale credentials from a prior provider.
@@ -416,6 +441,19 @@ pub fn save_api_setup(
 ) -> Result<()> {
     with_state_lock(|| {
         let mut config = load_saved_config()?;
+        let embedding_provider = endpoint_provider(
+            &embedding.base_url,
+            crate::openrouter::EMBEDDING_PROVIDER_ENV,
+            config.embedding_api.as_ref(),
+        )?;
+        let reranker_provider = match reranker {
+            Some(cfg) => endpoint_provider(
+                &cfg.base_url,
+                crate::openrouter::RERANKER_PROVIDER_ENV,
+                config.reranker_api.as_ref(),
+            )?,
+            None => None,
+        };
         let previous_secrets = load_saved_secrets()?;
         let mut secrets = previous_secrets.clone();
 
@@ -430,11 +468,13 @@ pub fn save_api_setup(
         config.embedding_api = Some(ApiEndpointConfig {
             base_url: embedding.base_url.clone(),
             model_id: embedding.model_id.clone(),
+            provider: embedding_provider,
         });
         config.core_config = Some(runtime.clone());
         config.reranker_api = reranker.map(|cfg| ApiEndpointConfig {
             base_url: cfg.base_url.clone(),
             model_id: cfg.model_id.clone(),
+            provider: reranker_provider,
         });
         if let Err(err) = save_config(&config) {
             let _ = save_secrets(&previous_secrets);
@@ -679,6 +719,32 @@ where
         push_set_if("EMBEDDING_MODEL_BASE_URL", &embedding.base_url, false);
         push_set_if("EMBEDDING_MODEL_ID", &embedding.model_id, false);
     }
+    match config
+        .embedding_api
+        .as_ref()
+        .and_then(|e| e.provider.as_ref())
+    {
+        Some(provider) => push_set_if(
+            crate::openrouter::EMBEDDING_PROVIDER_ENV,
+            &provider.to_string(),
+            false,
+        ),
+        None if force => clears.push(crate::openrouter::EMBEDDING_PROVIDER_ENV),
+        None => {}
+    }
+    match config
+        .reranker_api
+        .as_ref()
+        .and_then(|e| e.provider.as_ref())
+    {
+        Some(provider) => push_set_if(
+            crate::openrouter::RERANKER_PROVIDER_ENV,
+            &provider.to_string(),
+            false,
+        ),
+        None if force => clears.push(crate::openrouter::RERANKER_PROVIDER_ENV),
+        None => {}
+    }
     if let Some(api_key) = secrets.embedding_api_key.as_deref() {
         let shell_url = current_env("EMBEDDING_MODEL_BASE_URL");
         let saved_url = config.embedding_api.as_ref().map(|e| e.base_url.as_str());
@@ -914,10 +980,12 @@ mod tests {
             embedding_api: Some(ApiEndpointConfig {
                 base_url: "https://provider-a.example/v1".into(),
                 model_id: "model-a".into(),
+                provider: None,
             }),
             reranker_api: Some(ApiEndpointConfig {
                 base_url: "https://rerank-a.example/v1".into(),
                 model_id: "rerank-a".into(),
+                provider: None,
             }),
             ..Default::default()
         };
