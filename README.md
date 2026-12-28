@@ -17,6 +17,12 @@
 
 </div>
 
+> **Fork notice (`Aristoddle/Vera`, `3.1.0-aristoddle.1`)** — Actively maintained fork rebased cleanly on upstream [`VeraTools/vera v3.1.0`](https://github.com/VeraTools/vera/releases/tag/v3.1.0) with a small, auditable patchset:
+> - **Opt-in OpenRouter provider routing** (`VERA_OPENROUTER_PROVIDER_JSON`, `EMBEDDING_MODEL_PROVIDER_JSON`, `RERANKER_MODEL_PROVIDER_JSON`, e.g. `{"sort":"price"}`), persisted per endpoint and scoped strictly to `openrouter.ai` hosts.
+> - **Truncate-and-retry on `"maximum context length"`** API embedding responses in addition to `"maximum input length"`.
+> - **Fork-aware `vera doctor` & update checks** so `-aristoddle` builds never self-overwrite via upstream `vera upgrade`.
+> - Tested with OpenRouter `qwen/qwen3-embedding-8b` (4096-d) + local CUDA/OpenAI-compatible `nvidia/nemotron-3.5-rerank-8b` reranking.
+
 Vera indexes a repository and returns ranked functions, classes and call sites with file paths and line numbers. It also lists the callers of a function, HTTP routes, environment variable reads and implementations. It is one binary that runs on a CPU, with no server and no API key.
 
 On 1,251 search tasks across 63 open-source repositories, Vera 3.0 ties ColGREP 1.8.5 on ranking quality (0.843 and 0.844 nDCG@10). Indexing the code those tasks search took 13 seconds with Vera 3.1, against 982 for ColGREP. [Method and full table](docs/benchmarks.md#vera-colgrep-and-zvec-grep-december-2026).
