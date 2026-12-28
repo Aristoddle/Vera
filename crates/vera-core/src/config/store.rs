@@ -1185,4 +1185,42 @@ mod tests {
             17
         );
     }
+
+    #[test]
+    fn resolve_saved_env_plan_propagates_openrouter_provider_and_respects_shell_override() {
+        let config = StoredConfig {
+            embedding_api: Some(ApiEndpointConfig {
+                base_url: "https://openrouter.ai/api/v1".into(),
+                model_id: "qwen/qwen3-embedding-8b".into(),
+                provider: Some(serde_json::json!({"sort": "price"})),
+            }),
+            reranker_api: Some(ApiEndpointConfig {
+                base_url: "http://joe-razer:8131/v1".into(),
+                model_id: "nvidia/nemotron-3.5-rerank-8b".into(),
+                provider: None,
+            }),
+            ..Default::default()
+        };
+        let secrets = StoredSecrets::default();
+
+        let plan = resolve_saved_env_plan(&config, &secrets, |_| None, &[None, None, None], false);
+        assert!(plan.sets.iter().any(|(k, v)| {
+            *k == crate::openrouter::EMBEDDING_PROVIDER_ENV && v == r#"{"sort":"price"}"#
+        }));
+        assert!(
+            !plan
+                .sets
+                .iter()
+                .any(|(k, _)| *k == crate::openrouter::RERANKER_PROVIDER_ENV),
+            "non-OpenRouter reranker carries no provider"
+        );
+
+        let forced = resolve_saved_env_plan(&config, &secrets, |_| None, &[None, None, None], true);
+        assert!(
+            forced
+                .clears
+                .contains(&crate::openrouter::RERANKER_PROVIDER_ENV),
+            "force mode clears stale reranker provider when saved provider is None"
+        );
+    }
 }
