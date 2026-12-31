@@ -15,6 +15,7 @@
 //! - Custom override patterns
 
 mod explain;
+mod ignore_rules;
 
 pub use explain::explain_path;
 
@@ -408,16 +409,17 @@ pub(super) fn strip_root_prefix(
     None
 }
 
-/// The directory exclusions discovery applies, reusable without walking a tree.
+/// The path exclusions discovery applies, reusable without walking a tree.
 ///
-/// Built from the same `build_overrides` patterns `discover_files` installs on
-/// its walker, so a caller that has to classify a single path (the MCP file
+/// Built from the same `build_overrides` patterns and ignore files
+/// `discover_files` gives its walker, so a caller that has to classify a single path (the MCP file
 /// watcher deciding whether an event is worth an update cycle) cannot drift from
 /// what indexing actually skips.
 pub struct ExclusionMatcher {
     canonical_root: PathBuf,
     raw_root: Option<PathBuf>,
     overrides: Override,
+    ignore_rules: Option<ignore_rules::IgnoreRules>,
 }
 
 impl ExclusionMatcher {
@@ -435,19 +437,36 @@ impl ExclusionMatcher {
             .with_context(|| format!("failed to resolve path: {}", root.display()))?;
         let raw_root = (abs_raw != canonical_root).then_some(abs_raw);
         let overrides = build_overrides(&canonical_root, config)?;
+        let ignore_rules = if config.no_ignore {
+            None
+        } else {
+            // An unreadable policy file must cost extra updates, not lost events.
+            determine_ignore_strategy(&canonical_root, config)
+                .inspect_err(|error| warn!(%error, "ignore files skipped for path exclusions"))
+                .ok()
+                .map(|strategy| ignore_rules::IgnoreRules::new(&canonical_root, &strategy))
+        };
         Ok(Self {
             canonical_root,
             raw_root,
             overrides,
+            ignore_rules,
         })
     }
 
-    /// True if `path` lies in, or is, a directory discovery excludes.
-    ///
-    /// Paths outside the root are reported as not excluded: the caller cannot
-    /// classify them against these patterns, and treating them as excluded would
-    /// silently drop work.
+    /// True if discovery excludes `path`, or a directory above it, by pattern
+    /// or ignore file. Size and binary checks are not applied.
     pub fn is_excluded(&self, path: &Path) -> bool {
+        self.is_excluded_by_pattern(path)
+            || self.ignore_rules.as_ref().is_some_and(|rules| {
+                strip_root_prefix(&self.canonical_root, self.raw_root.as_deref(), path)
+                    .is_some_and(|relative| rules.is_ignored(&relative))
+            })
+    }
+
+    /// Like [`Self::is_excluded`] without ignore files, which can change where a
+    /// watcher does not look. Use this to choose which directories to watch.
+    pub fn is_excluded_by_pattern(&self, path: &Path) -> bool {
         let Some(relative) =
             strip_root_prefix(&self.canonical_root, self.raw_root.as_deref(), path)
         else {
@@ -1186,6 +1205,162 @@ mod tests {
             !matcher.is_excluded(Path::new("/somewhere/else/main.rs")),
             "a path outside the root cannot be classified, so it is not excluded"
         );
+    }
+
+    /// Every text file under `root`, with whether the matcher excludes it, must
+    /// split exactly as `discover_files` splits it.
+    fn assert_matcher_agrees_with_discovery(root: &Path, config: &IndexingConfig) {
+        fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    collect(&entry.path(), out);
+                } else {
+                    out.push(entry.path());
+                }
+            }
+        }
+        let root = root.canonicalize().unwrap();
+        let mut all = Vec::new();
+        collect(&root, &mut all);
+        let matcher = ExclusionMatcher::new(&root, config).unwrap();
+        let mut kept: Vec<String> = all
+            .iter()
+            .filter(|path| !matcher.is_excluded(path))
+            .map(|path| {
+                let relative = path.strip_prefix(&root).unwrap();
+                relative.to_string_lossy().replace('\\', "/")
+            })
+            .collect();
+        kept.sort();
+        let mut discovered: Vec<String> = discover_files(&root, config)
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|file| file.relative_path.replace('\\', "/"))
+            .collect();
+        discovered.sort();
+        assert_eq!(kept, discovered);
+    }
+
+    fn write_tree(root: &Path, files: &[(&str, &str)]) {
+        for (path, content) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+    }
+
+    const IGNORE_TREE: &[(&str, &str)] = &[
+        (".gitignore", "*.log\n/generated/\n!keep.log\n"),
+        (".ignore", "scratch/\n"),
+        ("src/lib.rs", "pub fn a() {}\n"),
+        ("src/a.log", "log\n"),
+        ("src/keep.log", "log\n"),
+        ("src/generated/ok.rs", "pub fn b() {}\n"),
+        ("generated/x.rs", "pub fn c() {}\n"),
+        ("generated/.gitignore", "!x.rs\n"),
+        ("scratch/y.rs", "pub fn d() {}\n"),
+        ("docs/guide.md", "guide\n"),
+        ("docs/keep.md", "keep\n"),
+        ("pkg/docs/inner.md", "inner\n"),
+        ("pkg/.gitignore", "local.rs\n!b.log\n"),
+        ("pkg/local.rs", "pub fn e() {}\n"),
+        ("pkg/b.log", "log\n"),
+        ("private/z.rs", "pub fn f() {}\n"),
+        ("nested/.git/HEAD", "ref: refs/heads/main\n"),
+        ("nested/n.log", "log\n"),
+        ("nested/only-here.rs", "pub fn g() {}\n"),
+        ("nested/.git/info/exclude", "only-here.rs\nkeep.log\n"),
+        ("nested/keep.log", "log\n"),
+        ("module/.git", "gitdir: ../.git/modules/module\n"),
+        (".git/modules/module/info/exclude", "kept.rs\n"),
+        ("module/kept.rs", "pub fn h() {}\n"),
+        (".git/HEAD", "ref: refs/heads/main\n"),
+        (".git/info/exclude", "private/\n"),
+    ];
+
+    #[test]
+    fn matcher_agrees_with_discovery_on_git_ignore_files() {
+        let dir = TempDir::new().unwrap();
+        write_tree(dir.path(), IGNORE_TREE);
+        assert_matcher_agrees_with_discovery(dir.path(), &default_config());
+
+        // A root below the repository still inherits the repository's rules.
+        assert_matcher_agrees_with_discovery(&dir.path().join("pkg"), &default_config());
+        assert_matcher_agrees_with_discovery(&dir.path().join("nested"), &default_config());
+
+        let mut config = default_config();
+        config.no_ignore = true;
+        assert_matcher_agrees_with_discovery(dir.path(), &config);
+    }
+
+    #[test]
+    fn matcher_agrees_with_discovery_on_linked_worktree_excludes() {
+        let dir = TempDir::new().unwrap();
+        let common = dir.path().canonicalize().unwrap().join("main/.git");
+        let pointer = format!("gitdir: {}\n", common.join("worktrees/wt").display());
+        write_tree(
+            dir.path(),
+            &[
+                ("main/.git/info/exclude", "!keep.log\nlocal.rs\n"),
+                ("main/.git/worktrees/wt/commondir", "../..\n"),
+                ("outer/.git/info/exclude", "*.log\n"),
+                ("outer/a.log", "log\n"),
+                ("outer/wt/.git", &pointer),
+                ("outer/wt/keep.log", "log\n"),
+                ("outer/wt/local.rs", "pub fn a() {}\n"),
+                ("outer/wt/lib.rs", "pub fn b() {}\n"),
+            ],
+        );
+        assert_matcher_agrees_with_discovery(&dir.path().join("outer"), &default_config());
+        assert_matcher_agrees_with_discovery(&dir.path().join("outer/wt"), &default_config());
+
+        // The walker follows a `.git` link to the pointer file.
+        #[cfg(unix)]
+        {
+            let dot_git = dir.path().join("outer/wt/.git");
+            fs::rename(&dot_git, dir.path().join("pointer")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("pointer"), &dot_git).unwrap();
+            assert_matcher_agrees_with_discovery(&dir.path().join("outer"), &default_config());
+        }
+    }
+
+    /// Only bites where the filesystem ignores case, as on macOS.
+    #[test]
+    fn matcher_agrees_with_discovery_on_differently_cased_ignore_files() {
+        // One policy per tree: a `.veraignore` turns `.gitignore` loading off.
+        for policy in [".GITIGNORE", ".VeraIgnore", ".IGNORE"] {
+            let dir = TempDir::new().unwrap();
+            write_tree(
+                dir.path(),
+                &[(policy, "new.rs\n"), ("new.rs", "pub fn a() {}\n")],
+            );
+            assert_matcher_agrees_with_discovery(dir.path(), &default_config());
+        }
+    }
+
+    #[test]
+    fn matcher_agrees_with_discovery_on_veraignore() {
+        for policy in [
+            "/docs/\n!docs/keep.md\n",
+            "#include .gitignore\n/docs/\n!a.log\n",
+        ] {
+            let dir = TempDir::new().unwrap();
+            write_tree(dir.path(), IGNORE_TREE);
+            write_tree(dir.path(), &[(".veraignore", policy)]);
+            assert_matcher_agrees_with_discovery(dir.path(), &default_config());
+        }
+    }
+
+    #[test]
+    fn matcher_excludes_deleted_paths_below_an_ignored_directory() {
+        let dir = TempDir::new().unwrap();
+        write_tree(dir.path(), &[(".veraignore", "/docs/\n")]);
+        let root = dir.path().canonicalize().unwrap();
+        let matcher = ExclusionMatcher::new(&root, &default_config()).unwrap();
+        assert!(matcher.is_excluded(&root.join("docs/gone.md")));
+        assert!(!matcher.is_excluded(&root.join("src/gone.rs")));
     }
 
     #[test]

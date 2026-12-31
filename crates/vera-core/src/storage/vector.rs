@@ -1595,22 +1595,12 @@ fn stage_disk_update(
     // generation under a fresh immutable filename.
     let new_flat_name = generation_flat_file_name(generation);
     let new_tombstone_name = generation_tombstone_file_name(generation);
-    let (flat_tmp, mut flat_file) = create_unique_temp_file(&storage.sidecar_dir, &new_flat_name)?;
+    let (flat_tmp, mut flat_file) = if previous_bytes > 0 {
+        copy_to_unique_temp_file(&storage.sidecar_dir, &new_flat_name, &prev_flat_path)?
+    } else {
+        create_unique_temp_file(&storage.sidecar_dir, &new_flat_name)?
+    };
     let write_result: Result<()> = (|| {
-        if previous_bytes > 0 {
-            let mut prev = File::open(&prev_flat_path).with_context(|| {
-                format!(
-                    "failed to open previous flat vector file: {}",
-                    prev_flat_path.display()
-                )
-            })?;
-            io::copy(&mut prev, &mut flat_file).with_context(|| {
-                format!(
-                    "failed to copy previous flat vector file: {}",
-                    prev_flat_path.display()
-                )
-            })?;
-        }
         for (offset, vector) in writes {
             write_vector_at(&mut flat_file, offset, vector)?;
         }
@@ -1862,6 +1852,42 @@ fn create_unique_temp_file(dir: &Path, base_name: &str) -> Result<(PathBuf, File
         "failed to allocate unique sidecar temp file in {}",
         dir.display()
     )
+}
+
+/// Copy `source` to a new temp file opened for writing.
+///
+/// `fs::copy` lets the filesystem share blocks (APFS clone, btrfs/XFS reflink),
+/// so a small update does not rewrite the whole vector file. APFS only clones
+/// onto a path that does not exist, hence the removal of the reserved name.
+fn copy_to_unique_temp_file(dir: &Path, base_name: &str, source: &Path) -> Result<(PathBuf, File)> {
+    let (temp_path, reserved) = create_unique_temp_file(dir, base_name)?;
+    let copied = reserved.metadata().and_then(|metadata| {
+        drop(reserved);
+        fs::remove_file(&temp_path)?;
+        fs::copy(source, &temp_path)?;
+        // The copy takes the source's mode, which may be read-only.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut permissions = metadata.permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(permissions.mode() | 0o200);
+        }
+        fs::set_permissions(&temp_path, permissions)?;
+        OpenOptions::new().write(true).open(&temp_path)
+    });
+    match copied {
+        Ok(file) => Ok((temp_path, file)),
+        Err(error) => {
+            let _ = fs::remove_file(&temp_path);
+            Err(error).with_context(|| {
+                format!(
+                    "failed to copy previous flat vector file: {}",
+                    source.display()
+                )
+            })
+        }
+    }
 }
 
 fn write_temp_file_in(dir: &Path, base_name: &str, bytes: &[u8]) -> Result<PathBuf> {
@@ -3786,6 +3812,32 @@ mod tests {
         // The existing read-only handle refreshes cleanly to the new generation.
         let hits = reader.search(&appended, 1).unwrap();
         assert_eq!(hits[0].chunk_id, "new");
+    }
+
+    #[test]
+    fn copied_temp_file_is_writable_and_leaves_the_source_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("vectors.1.f32");
+        fs::write(&source, [1u8; 64]).unwrap();
+        let mut read_only = fs::metadata(&source).unwrap().permissions();
+        read_only.set_readonly(true);
+        fs::set_permissions(&source, read_only).unwrap();
+
+        let (temp, mut file) =
+            copy_to_unique_temp_file(dir.path(), "vectors.2.f32", &source).unwrap();
+        file.write_all(&[2u8; 4]).unwrap();
+        drop(file);
+
+        assert_eq!(fs::read(&source).unwrap(), [1u8; 64]);
+        let copied = fs::read(&temp).unwrap();
+        assert_eq!(
+            (&copied[..4], &copied[4..]),
+            (&[2u8; 4][..], &[1u8; 60][..])
+        );
+
+        let missing = dir.path().join("vectors.0.f32");
+        assert!(copy_to_unique_temp_file(dir.path(), "vectors.3.f32", &missing).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
