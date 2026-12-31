@@ -352,7 +352,7 @@ fn start_watching_with_runtime(
                     e.path.is_dir()
                         && !is_index_artifact(&index_dir, &e.path)
                         && !is_git_dir(&e.path)
-                        && !exclusions.is_excluded(&e.path)
+                        && !exclusions.is_excluded_by_pattern(&e.path)
                 })
                 .map(|e| e.path.clone())
                 .collect();
@@ -497,7 +497,7 @@ fn collect_watch_directories(
             let path = entry.path();
             if is_index_artifact(idx_dir, &path)
                 || is_git_dir(&path)
-                || exclusions.is_excluded(&path)
+                || exclusions.is_excluded_by_pattern(&path)
             {
                 continue;
             }
@@ -531,7 +531,7 @@ fn is_index_artifact(idx_dir: &Path, path: &Path) -> bool {
 fn is_ignore_policy_file(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(|n| n.to_str()),
-        Some(".veraignore" | ".gitignore")
+        Some(".veraignore" | ".gitignore" | ".ignore")
     )
 }
 
@@ -1160,6 +1160,32 @@ mod tests {
         let excluded_file = root.join("target/deleted.rs");
         assert!(is_relevant_change(&excluded_file, &exclusions, || true));
         assert!(!is_relevant_change(&excluded_file, &exclusions, || false));
+    }
+
+    #[test]
+    fn files_named_by_veraignore_do_not_wake_the_updater_unless_indexed() {
+        let repo = repo_fixture();
+        let root = repo.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/log.md"), "x\n").unwrap();
+        std::fs::write(root.join(".veraignore"), "/docs/\n").unwrap();
+        let exclusions = ExclusionMatcher::new(&root, &IndexingConfig::default()).unwrap();
+
+        let ignored = root.join("docs/log.md");
+        assert!(!is_relevant_change(&ignored, &exclusions, || false));
+        assert!(is_relevant_change(&ignored, &exclusions, || true));
+        assert!(is_relevant_change(
+            &root.join(".veraignore"),
+            &exclusions,
+            || false
+        ));
+
+        let idx_dir = vera_core::indexing::index_dir(&root);
+        let dirs = collect_watch_directories(&root, &idx_dir, &exclusions);
+        assert!(
+            dirs.contains(&root.join("docs")),
+            "stays watched so that relaxing the ignore file takes effect"
+        );
     }
 
     #[test]
