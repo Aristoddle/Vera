@@ -169,7 +169,7 @@ fn load_git_exclude(repo_root: &Path) -> Option<Gitignore> {
 /// `.git` file without a `commondir` (a submodule) has no exclude file.
 fn git_common_dir(repo_root: &Path) -> Option<PathBuf> {
     let dot_git = repo_root.join(".git");
-    if !std::fs::symlink_metadata(&dot_git).ok()?.is_file() {
+    if !std::fs::metadata(&dot_git).ok()?.is_file() {
         return Some(dot_git);
     }
     let git_dir = PathBuf::from(first_line(&dot_git)?.strip_prefix("gitdir: ")?);

@@ -1315,22 +1315,29 @@ mod tests {
         );
         assert_matcher_agrees_with_discovery(&dir.path().join("outer"), &default_config());
         assert_matcher_agrees_with_discovery(&dir.path().join("outer/wt"), &default_config());
+
+        // The walker follows a `.git` link to the pointer file.
+        #[cfg(unix)]
+        {
+            let dot_git = dir.path().join("outer/wt/.git");
+            fs::rename(&dot_git, dir.path().join("pointer")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("pointer"), &dot_git).unwrap();
+            assert_matcher_agrees_with_discovery(&dir.path().join("outer"), &default_config());
+        }
     }
 
     /// Only bites where the filesystem ignores case, as on macOS.
     #[test]
     fn matcher_agrees_with_discovery_on_differently_cased_ignore_files() {
-        let dir = TempDir::new().unwrap();
-        write_tree(
-            dir.path(),
-            &[
-                (".GITIGNORE", "new.rs\n"),
-                (".VeraIgnore", "other.rs\n"),
-                ("new.rs", "pub fn a() {}\n"),
-                ("other.rs", "pub fn b() {}\n"),
-            ],
-        );
-        assert_matcher_agrees_with_discovery(dir.path(), &default_config());
+        // One policy per tree: a `.veraignore` turns `.gitignore` loading off.
+        for policy in [".GITIGNORE", ".VeraIgnore", ".IGNORE"] {
+            let dir = TempDir::new().unwrap();
+            write_tree(
+                dir.path(),
+                &[(policy, "new.rs\n"), ("new.rs", "pub fn a() {}\n")],
+            );
+            assert_matcher_agrees_with_discovery(dir.path(), &default_config());
+        }
     }
 
     #[test]
